@@ -69,6 +69,7 @@ object StatusBarFpsHook {
     private val dynamicAlignmentListeners = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<View, Boolean>()))
     @Volatile private var cachedClockRef: WeakReference<TextView>? = null
     @Volatile private var receiverRegistered = false
+    @Volatile private var isDozingOrScreenOff = false
 
     @Volatile private var isEnabled = true
     @Volatile private var currentPosition = "right"
@@ -135,6 +136,9 @@ object StatusBarFpsHook {
 
         // 5. Start background sampling worker (fixed 2.0s interval, autonomous timestats)
         startSamplingWorker()
+
+        // 6. Setup Doze / AOD state listener
+        setupDozeListener(module, classLoader)
     }
 
     private fun loadInitialPrefs(module: XposedModule) {
@@ -243,14 +247,29 @@ object StatusBarFpsHook {
     private fun registerReceiverWithContext(context: Context) {
         if (receiverRegistered) return
         val appContext = runCatching { context.applicationContext }.getOrNull() ?: context
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm != null && !pm.isInteractive) {
+            isDozingOrScreenOff = true
+        }
         val filter = IntentFilter().apply {
             addAction(ACTION_CONFIG_CHANGED)
             addAction(ACTION_FPS_UPDATE)
             addAction(ACTION_PING)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
         }
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        isDozingOrScreenOff = true
+                        updateVisibilities()
+                    }
+                    Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                        isDozingOrScreenOff = false
+                        updateVisibilities()
+                    }
                     ACTION_PING -> {
                         val pongIntent = Intent(ACTION_PONG).apply {
                             setPackage("com.cramqin.hyperfps")
@@ -642,7 +661,7 @@ object StatusBarFpsHook {
     }
 
     private fun updateRightViewDynamicOffset(fpsView: View) {
-        if (!isEnabled || currentPosition != "right") return
+        if (!isEnabled || currentPosition != "right" || isDozingOrScreenOff) return
         if (fpsView.visibility != View.VISIBLE || fpsView.width <= 0 || !fpsView.isAttachedToWindow) return
         val root = fpsView.rootView ?: return
         val parent = fpsView.parent as? View ?: return
@@ -787,6 +806,44 @@ object StatusBarFpsHook {
         }
     }
 
+    private fun setupDozeListener(module: XposedModule, classLoader: ClassLoader) {
+        val sscCls = findClass("com.android.systemui.statusbar.StatusBarStateControllerImpl", classLoader) ?: return
+        for (m in sscCls.declaredMethods.filter { it.name == "setIsDozing" }) {
+            hookMethod(module, m) { chain ->
+                val res = chain.proceed()
+                val dozing = chain.args.getOrNull(0) as? Boolean ?: false
+                mainHandler.post {
+                    if (isDozingOrScreenOff != dozing) {
+                        isDozingOrScreenOff = dozing
+                        Log.i(TAG, "Dozing state changed (setIsDozing): isDozing=$dozing")
+                        updateVisibilities()
+                    }
+                }
+                res
+            }
+        }
+        for (m in sscCls.declaredMethods.filter { it.name == "setDozeAmount" }) {
+            hookMethod(module, m) { chain ->
+                val res = chain.proceed()
+                val amount = (chain.args.getOrNull(0) as? Number)?.toFloat() ?: 0f
+                if (amount >= 0.99f && !isDozingOrScreenOff) {
+                    mainHandler.post {
+                        isDozingOrScreenOff = true
+                        Log.i(TAG, "Dozing state changed (setDozeAmount): amount=$amount -> hide")
+                        updateVisibilities()
+                    }
+                } else if (amount <= 0.01f && isDozingOrScreenOff) {
+                    mainHandler.post {
+                        isDozingOrScreenOff = false
+                        Log.i(TAG, "Dozing state changed (setDozeAmount): amount=$amount -> show")
+                        updateVisibilities()
+                    }
+                }
+                res
+            }
+        }
+    }
+
     private fun ensureInjectedFromClock(clock: TextView) {
         if (!clock.isAttachedToWindow) return
         var p = clock.parent as? View
@@ -889,8 +946,9 @@ object StatusBarFpsHook {
             leftViews.removeAll { it.parent == null }
             rightViews.removeAll { it.parent == null }
 
+            val shouldHide = isDozingOrScreenOff
             for (tv in leftViews) {
-                val show = isEnabled && currentPosition == "left"
+                val show = isEnabled && currentPosition == "left" && !shouldHide
                 tv.visibility = if (show) View.VISIBLE else View.GONE
                 if (show) {
                     syncColorWithClock(tv)
@@ -898,7 +956,7 @@ object StatusBarFpsHook {
                 }
             }
             for (tv in rightViews) {
-                val show = isEnabled && currentPosition == "right"
+                val show = isEnabled && currentPosition == "right" && !shouldHide
                 tv.visibility = if (show) View.VISIBLE else View.GONE
                 if (show) {
                     syncColorWithClock(tv)
@@ -910,11 +968,12 @@ object StatusBarFpsHook {
     }
 
     private fun updateFpsText(fpsText: String) {
+        if (isDozingOrScreenOff) return
         val activeList = if (currentPosition == "left") leftViews else rightViews
         for (tv in activeList) {
             if (tv.parent == null) continue
             (tv as? TextView)?.text = fpsText
-            if (isEnabled) {
+            if (isEnabled && !isDozingOrScreenOff) {
                 tv.visibility = View.VISIBLE
             }
             applyStyleToView(tv)
@@ -947,7 +1006,15 @@ object StatusBarFpsHook {
                 val powerManager = context?.getSystemService(Context.POWER_SERVICE) as? PowerManager
                 val isScreenOn = powerManager?.isInteractive ?: true
 
-                if (!isEnabled || !isScreenOn) {
+                if (!isScreenOn && !isDozingOrScreenOff) {
+                    isDozingOrScreenOff = true
+                    mainHandler.post { updateVisibilities() }
+                } else if (isScreenOn && isDozingOrScreenOff) {
+                    isDozingOrScreenOff = false
+                    mainHandler.post { updateVisibilities() }
+                }
+
+                if (!isEnabled || !isScreenOn || isDozingOrScreenOff) {
                     return STATUSBAR_POLL_INTERVAL_MS
                 }
 
