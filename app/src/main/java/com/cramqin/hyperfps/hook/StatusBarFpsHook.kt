@@ -266,9 +266,20 @@ object StatusBarFpsHook {
                         isDozingOrScreenOff = true
                         updateVisibilities()
                     }
-                    Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
-                        isDozingOrScreenOff = false
-                        updateVisibilities()
+                    Intent.ACTION_SCREEN_ON -> {
+                        mainHandler.postDelayed({
+                            val pm = ctx?.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                            if (pm?.isInteractive == true && isDozingOrScreenOff) {
+                                isDozingOrScreenOff = false
+                                updateVisibilities()
+                            }
+                        }, 350L)
+                    }
+                    Intent.ACTION_USER_PRESENT -> {
+                        if (isDozingOrScreenOff) {
+                            isDozingOrScreenOff = false
+                            updateVisibilities()
+                        }
                     }
                     ACTION_PING -> {
                         val pongIntent = Intent(ACTION_PONG).apply {
@@ -692,9 +703,20 @@ object StatusBarFpsHook {
         val targetLeft = minIconX - gapPx - fpsView.width
         val desiredTranslationX = (targetLeft - baseScreenX).toFloat()
 
-        if (java.lang.Math.abs(fpsView.translationX - desiredTranslationX) > 0.5f) {
-            fpsView.translationX = desiredTranslationX
-            Log.i(TAG, "DynamicAlign: icons=${candidateIcons.size}, minIconX=$minIconX, baseScreenX=$baseScreenX, targetLeft=$targetLeft, desiredTransX=$desiredTranslationX")
+        val currentTransX = fpsView.translationX
+        val diff = java.lang.Math.abs(currentTransX - desiredTranslationX)
+        if (diff > 0.5f) {
+            if (fpsView.visibility != View.VISIBLE || fpsView.alpha < 0.1f || currentTransX == 0f) {
+                fpsView.animate().cancel()
+                fpsView.translationX = desiredTranslationX
+            } else {
+                fpsView.animate()
+                    .translationX(desiredTranslationX)
+                    .setDuration(180)
+                    .setInterpolator(android.view.animation.DecelerateInterpolator())
+                    .start()
+            }
+            Log.i(TAG, "DynamicAlign: icons=${candidateIcons.size}, minIconX=$minIconX, desiredTransX=$desiredTranslationX, diff=$diff")
             for (icon in candidateIcons) {
                 val l = IntArray(2)
                 icon.getLocationOnScreen(l)
@@ -812,11 +834,13 @@ object StatusBarFpsHook {
             hookMethod(module, m) { chain ->
                 val res = chain.proceed()
                 val dozing = chain.args.getOrNull(0) as? Boolean ?: false
-                mainHandler.post {
-                    if (isDozingOrScreenOff != dozing) {
-                        isDozingOrScreenOff = dozing
-                        Log.i(TAG, "Dozing state changed (setIsDozing): isDozing=$dozing")
-                        updateVisibilities()
+                if (dozing) {
+                    mainHandler.post {
+                        if (!isDozingOrScreenOff) {
+                            isDozingOrScreenOff = true
+                            Log.i(TAG, "Dozing state changed (setIsDozing=true): hide")
+                            updateVisibilities()
+                        }
                     }
                 }
                 res
@@ -829,13 +853,13 @@ object StatusBarFpsHook {
                 if (amount >= 0.99f && !isDozingOrScreenOff) {
                     mainHandler.post {
                         isDozingOrScreenOff = true
-                        Log.i(TAG, "Dozing state changed (setDozeAmount): amount=$amount -> hide")
+                        Log.i(TAG, "Dozing state changed (setDozeAmount=$amount): hide")
                         updateVisibilities()
                     }
-                } else if (amount <= 0.01f && isDozingOrScreenOff) {
+                } else if (amount <= 0.05f && isDozingOrScreenOff) {
                     mainHandler.post {
                         isDozingOrScreenOff = false
-                        Log.i(TAG, "Dozing state changed (setDozeAmount): amount=$amount -> show")
+                        Log.i(TAG, "Dozing state changed (setDozeAmount=$amount): wake transition finished, show")
                         updateVisibilities()
                     }
                 }
@@ -892,11 +916,8 @@ object StatusBarFpsHook {
             } else {
                 tv.setTextColor(Color.WHITE)
             }
-            val clockAlpha = clock.alpha
-            tv.alpha = if (clockAlpha > 0.1f) clockAlpha else 1.0f
         } else {
             tv.setTextColor(Color.WHITE)
-            tv.alpha = 1.0f
         }
     }
 
@@ -949,19 +970,35 @@ object StatusBarFpsHook {
             val shouldHide = isDozingOrScreenOff
             for (tv in leftViews) {
                 val show = isEnabled && currentPosition == "left" && !shouldHide
-                tv.visibility = if (show) View.VISIBLE else View.GONE
                 if (show) {
+                    val wasHidden = tv.visibility != View.VISIBLE
+                    if (wasHidden) {
+                        tv.visibility = View.VISIBLE
+                        tv.alpha = 0f
+                        tv.animate().alpha(1.0f).setDuration(250).start()
+                    }
                     syncColorWithClock(tv)
-                    tv.alpha = 1.0f
+                } else {
+                    tv.animate().cancel()
+                    tv.visibility = View.GONE
+                    tv.alpha = 0f
                 }
             }
             for (tv in rightViews) {
                 val show = isEnabled && currentPosition == "right" && !shouldHide
-                tv.visibility = if (show) View.VISIBLE else View.GONE
                 if (show) {
+                    val wasHidden = tv.visibility != View.VISIBLE
+                    if (wasHidden) {
+                        tv.visibility = View.VISIBLE
+                        tv.alpha = 0f
+                        tv.animate().alpha(1.0f).setDuration(250).start()
+                    }
                     syncColorWithClock(tv)
-                    tv.alpha = 1.0f
                     tv.post { updateRightViewDynamicOffset(tv) }
+                } else {
+                    tv.animate().cancel()
+                    tv.visibility = View.GONE
+                    tv.alpha = 0f
                 }
             }
         }
@@ -973,9 +1010,6 @@ object StatusBarFpsHook {
         for (tv in activeList) {
             if (tv.parent == null) continue
             (tv as? TextView)?.text = fpsText
-            if (isEnabled && !isDozingOrScreenOff) {
-                tv.visibility = View.VISIBLE
-            }
             applyStyleToView(tv)
             syncColorWithClock(tv, null)
             if (tv.tag == TAG_RIGHT) {
@@ -1008,9 +1042,6 @@ object StatusBarFpsHook {
 
                 if (!isScreenOn && !isDozingOrScreenOff) {
                     isDozingOrScreenOff = true
-                    mainHandler.post { updateVisibilities() }
-                } else if (isScreenOn && isDozingOrScreenOff) {
-                    isDozingOrScreenOff = false
                     mainHandler.post { updateVisibilities() }
                 }
 
