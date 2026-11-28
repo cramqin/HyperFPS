@@ -429,35 +429,7 @@ object StatusBarFpsHook {
             return Pair(statusIconArea, systemIcons ?: (if (statusIconArea.childCount > 0) statusIconArea.getChildAt(0) else null))
         }
 
-        // 3. Fallback: Find MiuiStatusBatteryContainer
-        val batteryContainer = findViewByClassName(scopeView, "MiuiStatusBatteryContainer")
-        if (batteryContainer != null) {
-            val parent = batteryContainer.parent as? ViewGroup
-            val grandParent = parent?.parent as? ViewGroup
-            if (grandParent is LinearLayout) {
-                return Pair(grandParent, parent)
-            }
-            if (parent is LinearLayout) {
-                return Pair(parent, batteryContainer)
-            }
-            if (grandParent != null) {
-                return Pair(grandParent, parent)
-            }
-            if (parent != null) {
-                return Pair(parent, null)
-            }
-        }
-
-        // 4. Alternate status bar layout: status_icons_container
-        val statusIconsContainerId = res.getIdentifier("status_icons_container", "id", PKG_SYSTEMUI)
-        val statusIconsContainer = if (statusIconsContainerId != 0) scopeView?.findViewById<ViewGroup>(statusIconsContainerId) else null
-        if (statusIconsContainer != null) {
-            val parent = statusIconsContainer.parent as? ViewGroup
-            if (parent is LinearLayout) return Pair(parent, statusIconsContainer)
-            return Pair(statusIconsContainer, null)
-        }
-
-        return Pair(fallbackEndSide, null)
+        return Pair(null, null)
     }
 
     private fun injectToLeftContainer(
@@ -632,8 +604,20 @@ object StatusBarFpsHook {
         val halfScreen = (screenWidth * 0.45f).toInt()
 
         fun checkAndAdd(view: View) {
-            if (!isIconActuallyVisible(view)) return
+            if (view.visibility != View.VISIBLE || view.alpha < 0.1f || view.width <= 0) return
             if (view.tag == TAG_RIGHT || view.tag == TAG_LEFT) return
+
+            val cName = view.javaClass.simpleName
+            // If view is a ViewGroup container, inspect its children recursively; never add the container itself!
+            if (view is ViewGroup && (view.childCount > 0 || cName.contains("Container") || cName.contains("Area") || cName.contains("Layout"))) {
+                for (i in 0 until view.childCount) {
+                    val child = view.getChildAt(i) ?: continue
+                    checkAndAdd(child)
+                }
+                return
+            }
+
+            if (!isIconActuallyVisible(view)) return
             val loc = IntArray(2)
             view.getLocationOnScreen(loc)
             if (loc[0] >= halfScreen && loc[0] < screenWidth) {
@@ -641,31 +625,17 @@ object StatusBarFpsHook {
             }
         }
 
-        fun inspectContainer(container: ViewGroup?) {
-            if (container == null || container.visibility != View.VISIBLE) return
-            for (i in 0 until container.childCount) {
-                val child = container.getChildAt(i) ?: continue
-                if (child.visibility != View.VISIBLE || child.alpha < 0.1f || child.width <= 0) continue
-                if (child.tag == TAG_RIGHT || child.tag == TAG_LEFT) continue
-                checkAndAdd(child)
-            }
-        }
-
         // 1. Status icons container (WiFi, Signal, BT, Speed, HyperCeiler temp)
-        inspectContainer(findStatusIconsContainer(root))
+        findStatusIconsContainer(root)?.let { checkAndAdd(it) }
 
         // 2. Battery container
-        inspectContainer(findBatteryContainer(root))
+        findBatteryContainer(root)?.let { checkAndAdd(it) }
 
         // 3. Lockscreen status icon area
         val lockAreaId = root.resources?.getIdentifier("status_icon_area", "id", PKG_SYSTEMUI) ?: 0
         if (lockAreaId != 0) {
             val lockArea = root.findViewById<ViewGroup>(lockAreaId)
-            inspectContainer(lockArea)
-            val sysIconsId = root.resources?.getIdentifier("system_icons", "id", PKG_SYSTEMUI) ?: 0
-            if (sysIconsId != 0) {
-                inspectContainer(root.findViewById<ViewGroup>(sysIconsId))
-            }
+            if (lockArea != null) checkAndAdd(lockArea)
         }
 
         return icons
