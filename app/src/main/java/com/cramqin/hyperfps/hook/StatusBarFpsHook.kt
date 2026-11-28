@@ -70,6 +70,10 @@ object StatusBarFpsHook {
     @Volatile private var cachedClockRef: WeakReference<TextView>? = null
     @Volatile private var receiverRegistered = false
     @Volatile private var isDozingOrScreenOff = false
+    private val wakeRunnable = Runnable {
+        isDozingOrScreenOff = false
+        updateVisibilities()
+    }
 
     @Volatile private var isEnabled = true
     @Volatile private var currentPosition = "right"
@@ -263,19 +267,16 @@ object StatusBarFpsHook {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
+                        mainHandler.removeCallbacks(wakeRunnable)
                         isDozingOrScreenOff = true
                         updateVisibilities()
                     }
                     Intent.ACTION_SCREEN_ON -> {
-                        mainHandler.postDelayed({
-                            val pm = ctx?.getSystemService(Context.POWER_SERVICE) as? PowerManager
-                            if (pm?.isInteractive == true && isDozingOrScreenOff) {
-                                isDozingOrScreenOff = false
-                                updateVisibilities()
-                            }
-                        }, 350L)
+                        mainHandler.removeCallbacks(wakeRunnable)
+                        mainHandler.postDelayed(wakeRunnable, 400L)
                     }
                     Intent.ACTION_USER_PRESENT -> {
+                        mainHandler.removeCallbacks(wakeRunnable)
                         if (isDozingOrScreenOff) {
                             isDozingOrScreenOff = false
                             updateVisibilities()
@@ -706,8 +707,7 @@ object StatusBarFpsHook {
         val currentTransX = fpsView.translationX
         val diff = java.lang.Math.abs(currentTransX - desiredTranslationX)
         if (diff > 0.5f) {
-            if (fpsView.visibility != View.VISIBLE || fpsView.alpha < 0.1f || currentTransX == 0f) {
-                fpsView.animate().cancel()
+            if (fpsView.visibility != View.VISIBLE || currentTransX == 0f) {
                 fpsView.translationX = desiredTranslationX
             } else {
                 fpsView.animate()
@@ -837,6 +837,7 @@ object StatusBarFpsHook {
                 if (dozing) {
                     mainHandler.post {
                         if (!isDozingOrScreenOff) {
+                            mainHandler.removeCallbacks(wakeRunnable)
                             isDozingOrScreenOff = true
                             Log.i(TAG, "Dozing state changed (setIsDozing=true): hide")
                             updateVisibilities()
@@ -852,12 +853,14 @@ object StatusBarFpsHook {
                 val amount = (chain.args.getOrNull(0) as? Number)?.toFloat() ?: 0f
                 if (amount >= 0.99f && !isDozingOrScreenOff) {
                     mainHandler.post {
+                        mainHandler.removeCallbacks(wakeRunnable)
                         isDozingOrScreenOff = true
                         Log.i(TAG, "Dozing state changed (setDozeAmount=$amount): hide")
                         updateVisibilities()
                     }
                 } else if (amount <= 0.05f && isDozingOrScreenOff) {
                     mainHandler.post {
+                        mainHandler.removeCallbacks(wakeRunnable)
                         isDozingOrScreenOff = false
                         Log.i(TAG, "Dozing state changed (setDozeAmount=$amount): wake transition finished, show")
                         updateVisibilities()
@@ -919,6 +922,7 @@ object StatusBarFpsHook {
         } else {
             tv.setTextColor(Color.WHITE)
         }
+        tv.alpha = 1.0f
     }
 
     private fun findCachedClock(iconView: View): TextView? {
@@ -970,35 +974,19 @@ object StatusBarFpsHook {
             val shouldHide = isDozingOrScreenOff
             for (tv in leftViews) {
                 val show = isEnabled && currentPosition == "left" && !shouldHide
+                tv.visibility = if (show) View.VISIBLE else View.GONE
                 if (show) {
-                    val wasHidden = tv.visibility != View.VISIBLE
-                    if (wasHidden) {
-                        tv.visibility = View.VISIBLE
-                        tv.alpha = 0f
-                        tv.animate().alpha(1.0f).setDuration(250).start()
-                    }
+                    tv.alpha = 1.0f
                     syncColorWithClock(tv)
-                } else {
-                    tv.animate().cancel()
-                    tv.visibility = View.GONE
-                    tv.alpha = 0f
                 }
             }
             for (tv in rightViews) {
                 val show = isEnabled && currentPosition == "right" && !shouldHide
+                tv.visibility = if (show) View.VISIBLE else View.GONE
                 if (show) {
-                    val wasHidden = tv.visibility != View.VISIBLE
-                    if (wasHidden) {
-                        tv.visibility = View.VISIBLE
-                        tv.alpha = 0f
-                        tv.animate().alpha(1.0f).setDuration(250).start()
-                    }
+                    tv.alpha = 1.0f
                     syncColorWithClock(tv)
                     tv.post { updateRightViewDynamicOffset(tv) }
-                } else {
-                    tv.animate().cancel()
-                    tv.visibility = View.GONE
-                    tv.alpha = 0f
                 }
             }
         }
@@ -1010,6 +998,10 @@ object StatusBarFpsHook {
         for (tv in activeList) {
             if (tv.parent == null) continue
             (tv as? TextView)?.text = fpsText
+            if (isEnabled && !isDozingOrScreenOff) {
+                tv.visibility = View.VISIBLE
+                tv.alpha = 1.0f
+            }
             applyStyleToView(tv)
             syncColorWithClock(tv, null)
             if (tv.tag == TAG_RIGHT) {
