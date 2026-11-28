@@ -598,12 +598,41 @@ object StatusBarFpsHook {
         return null
     }
 
+    private fun isIconActuallyVisible(view: View): Boolean {
+        if (view.visibility != View.VISIBLE || view.alpha < 0.1f) return false
+        if (view.width <= 0 || view.height <= 0) return false
+
+        // Check isIconVisible()
+        runCatching {
+            val m = view.javaClass.methods.firstOrNull { it.name == "isIconVisible" && it.parameterCount == 0 }
+            if (m != null && m.invoke(view) == false) return false
+        }
+
+        // Check getVisibleState() (STATE_ICON = 0, STATE_DOT = 1, STATE_HIDDEN = 2)
+        runCatching {
+            val m = view.javaClass.methods.firstOrNull { it.name == "getVisibleState" && it.parameterCount == 0 }
+            if (m != null && (m.invoke(view) as? Int) == 2) return false
+        }
+
+        // Check TextView text content
+        if (view is TextView) {
+            if (view.text.isNullOrBlank()) return false
+        }
+
+        // Check ImageView drawable
+        if (view is android.widget.ImageView) {
+            if (view.drawable == null) return false
+        }
+
+        return true
+    }
+
     private fun collectCandidateIcons(root: View, screenWidth: Int): List<View> {
         val icons = mutableListOf<View>()
         val halfScreen = (screenWidth * 0.45f).toInt()
 
         fun checkAndAdd(view: View) {
-            if (view.visibility != View.VISIBLE || view.alpha < 0.1f || view.width <= 0) return
+            if (!isIconActuallyVisible(view)) return
             if (view.tag == TAG_RIGHT || view.tag == TAG_LEFT) return
             val loc = IntArray(2)
             view.getLocationOnScreen(loc)
@@ -677,6 +706,12 @@ object StatusBarFpsHook {
         if (java.lang.Math.abs(fpsView.translationX - desiredTranslationX) > 0.5f) {
             fpsView.translationX = desiredTranslationX
             Log.i(TAG, "DynamicAlign: icons=${candidateIcons.size}, minIconX=$minIconX, baseScreenX=$baseScreenX, targetLeft=$targetLeft, desiredTransX=$desiredTranslationX")
+            for (icon in candidateIcons) {
+                val l = IntArray(2)
+                icon.getLocationOnScreen(l)
+                val textInfo = if (icon is TextView) " text='${icon.text}'" else ""
+                Log.i(TAG, "  icon: ${icon.javaClass.simpleName}, x=${l[0]}, w=${icon.width}$textInfo")
+            }
         }
     }
 
