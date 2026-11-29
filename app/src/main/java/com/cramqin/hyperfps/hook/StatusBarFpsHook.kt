@@ -435,12 +435,16 @@ object StatusBarFpsHook {
                         if (!slotList.contains(SLOT_NAME)) {
                             val batteryIndex = slotList.indexOf("battery_info")
                             val netSpeedIndex = slotList.indexOf("network_speed")
-                            val targetIndex = maxOf(batteryIndex, netSpeedIndex)
-                            if (targetIndex >= 0) {
-                                slotList.add(targetIndex + 1, SLOT_NAME)
+                            val validIndices = listOf(batteryIndex, netSpeedIndex).filter { it >= 0 }
+                            val insertIndex = if (validIndices.isNotEmpty()) {
+                                validIndices.minOrNull()!!
                             } else {
-                                slotList.add(SLOT_NAME)
+                                val wifiIndex = slotList.indexOf("wifi")
+                                val mobileIndex = slotList.indexOf("mobile")
+                                val signalIndices = listOf(wifiIndex, mobileIndex).filter { it >= 0 }
+                                if (signalIndices.isNotEmpty()) signalIndices.minOrNull()!! else 0
                             }
+                            slotList.add(insertIndex, SLOT_NAME)
                             chain.args[0] = slotList.toTypedArray()
                         }
                     }
@@ -461,13 +465,18 @@ object StatusBarFpsHook {
 
             val batteryIndex = slots.indexOfFirst { (getField(it, "mName") as? String) == "battery_info" }
             val netSpeedIndex = slots.indexOfFirst { (getField(it, "mName") as? String) == "network_speed" }
-            val targetIndex = maxOf(batteryIndex, netSpeedIndex)
-            if (targetIndex >= 0) {
-                slots.add(targetIndex + 1, fpsSlot)
+            val validIndices = listOf(batteryIndex, netSpeedIndex).filter { it >= 0 }
+            val insertIndex = if (validIndices.isNotEmpty()) {
+                validIndices.minOrNull()!!
             } else {
-                slots.add(fpsSlot)
+                val wifiIndex = slots.indexOfFirst { (getField(it, "mName") as? String) == "wifi" }
+                val mobileIndex = slots.indexOfFirst { (getField(it, "mName") as? String) == "mobile" }
+                val signalIndices = listOf(wifiIndex, mobileIndex).filter { it >= 0 }
+                if (signalIndices.isNotEmpty()) signalIndices.minOrNull()!! else 0
             }
-            Log.i(TAG, "OS4 status bar slots: $SLOT_NAME positioned at index ${targetIndex + 1}")
+
+            slots.add(insertIndex, fpsSlot)
+            Log.i(TAG, "OS4 status bar slots: $SLOT_NAME positioned to the left at index $insertIndex (batteryIndex=$batteryIndex, netSpeedIndex=$netSpeedIndex)")
         }.onFailure {
             Log.w(TAG, "setupOS4Slots failed", it)
         }
@@ -700,6 +709,28 @@ object StatusBarFpsHook {
                 }
             }
         }
+
+        // 3. MiuiPhoneStatusBarView / PhoneStatusBarView
+        for (vName in listOf("com.android.systemui.statusbar.phone.MiuiPhoneStatusBarView", "com.android.systemui.statusbar.phone.PhoneStatusBarView")) {
+            val vCls = findClass(vName, classLoader) ?: continue
+            for (m in vCls.declaredMethods.filter { (it.name == "onFinishInflate" || it.name == "onAttachedToWindow") && it.parameterTypes.isEmpty() }) {
+                hookMethod(module, m) { chain ->
+                    val res = chain.proceed()
+                    val view = chain.thisObject as? ViewGroup ?: return@hookMethod res
+                    view.post {
+                        val context = view.context ?: return@post
+                        registerReceiverWithContext(context)
+                        val clockId = view.resources.getIdentifier(ID_CLOCK, "id", PKG_SYSTEMUI)
+                        val clockView = if (clockId != 0) view.findViewById<View>(clockId) else null
+                        val leftContainer = (clockView?.parent as? ViewGroup)
+                        if (leftContainer != null) {
+                            injectToLeftContainer(context, leftContainer, clockView)
+                        }
+                    }
+                    res
+                }
+            }
+        }
     }
 
     private fun injectToLeftContainer(
@@ -801,6 +832,11 @@ object StatusBarFpsHook {
                         if (clock != null) {
                             mainHandler.post {
                                 cachedClockRef = WeakReference(clock)
+                                val container = clock.parent as? ViewGroup
+                                val context = clock.context
+                                if (container != null && context != null && container.findViewWithTag<View>(TAG_LEFT) == null) {
+                                    injectToLeftContainer(context, container, clock)
+                                }
                                 for (v in leftViews) syncColorWithClock(v, clock)
                                 for (v in rightViews) syncColorWithClock(v, clock)
                             }
@@ -941,6 +977,11 @@ object StatusBarFpsHook {
             val showLeft = isEnabled && currentPosition == "left" && !isDozingOrScreenOff
             for (v in leftViews) {
                 v.visibility = if (showLeft) View.VISIBLE else View.GONE
+                if (showLeft) {
+                    v.alpha = 1.0f
+                    (v as? TextView)?.text = lastFpsText
+                    syncColorWithClock(v)
+                }
             }
 
             val showRight = isEnabled && currentPosition == "right" && !isDozingOrScreenOff
