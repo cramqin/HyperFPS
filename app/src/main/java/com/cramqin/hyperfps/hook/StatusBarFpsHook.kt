@@ -15,6 +15,7 @@ import android.os.Message
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -31,42 +32,54 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * SystemUI Hook (libxposed API 102):
- * Injects a real-time FPS readout into HyperOS Status Bar using a standalone TextView.
+ * Injects a real-time FPS readout into HyperOS Status Bar.
  *
- * Direct container injection for both Left and Right side:
- * - Left side (near Clock): PhoneStatusBarViewController.startSideContainer or clock.parent
- * - Right side (near Battery / System icons): PhoneStatusBarViewController.endSideContainer or battery.parent
- * - Zero conflict with stock NetworkSpeedView or HyperCeiler (does not hook NetworkSpeedView or IconManager)
- * - Real-time switching (left/right) and toggle (on/off) via broadcast `com.cramqin.hyperfps.ACTION_CONFIG_CHANGED`
- * - Dynamic color synchronization with MiuiClock (dark mode / light mode adaptive)
- * - Fixed 2.0s polling rate (independent of overlay polling rate)
- * - Monotonic SurfaceFlinger timestats delta sampling (zero conflict with overlay)
+ * Architecture (HyperCeiler Native Style):
+ * - Right Side: Integrated natively as a StatusBarIconHolder ("fps_info", type 92) into StatusBarIconList,
+ *   StatusBarIconController, and IconManager. Instantiates native NetworkSpeedView widgets.
+ *   - Native screen-on / AOD fade-in (zero early pop-in)
+ *   - Native lockscreen-to-unlocked crossfade (zero 500ms disappear flicker)
+ *   - Automatic Quick Status Bar / QS Header support via QuickStatusBarHeader's IconManager
+ *   - Automatically ordered to the leftmost position relative to battery info and network speed
+ *   - Zero layout collision with HyperCeiler battery info ("battery_info", type 91)
+ * - Left Side: Container injection into startSideContainer / next to Clock
+ * - Color Sync: Clock text color & alpha synchronization
+ * - Sampling: Autonomous 2.0s SurfaceFlinger timestats sampling
  */
 object StatusBarFpsHook {
 
     private const val TAG = "HyperFPS"
+    private const val SLOT_NAME = "fps_info"
+    private const val ICON_TYPE = 92
+
     private const val ACTION_CONFIG_CHANGED = "com.cramqin.hyperfps.ACTION_CONFIG_CHANGED"
     private const val ACTION_FPS_UPDATE = "com.cramqin.hyperfps.ACTION_FPS_UPDATE"
     private const val ACTION_STATUSBAR_ACK = "com.cramqin.hyperfps.ACTION_STATUSBAR_ACK"
     private const val ACTION_PING = "com.cramqin.hyperfps.ACTION_PING"
     private const val ACTION_PONG = "com.cramqin.hyperfps.ACTION_PONG"
     private const val MSG_WORKER_TICK = 200021
-    private const val STATUSBAR_POLL_INTERVAL_MS = 2000L // Fixed 2.0s rate matching HyperCeiler
+    private const val STATUSBAR_POLL_INTERVAL_MS = 2000L
 
     private const val TAG_LEFT = "hyperfps_statusbar_left"
     private const val TAG_RIGHT = "hyperfps_statusbar_right"
+    private const val TAG_FPS_ICON_KEY = 0x7f090000 + 1092
+    private const val TAG_NETWORK_SPEED_NUMBER = "network_speed_number"
+    private const val TAG_NETWORK_SPEED_UNIT = "network_speed_unit"
 
+    private const val FIELD_CONTAINER = "mContainer"
+    private const val FIELD_NETWORK_SPEED_NUMBER_TEXT = "mNetworkSpeedNumberText"
+    private const val FIELD_NETWORK_SPEED_UNIT_TEXT = "mNetworkSpeedUnitText"
+    private const val FIELD_VISIBLE_BY_CONTROLLER = "mVisibleByController"
     private const val FIELD_M_CLOCK_VIEW = "mClockView"
 
     private const val PKG_SYSTEMUI = "com.android.systemui"
     private const val ID_CLOCK = "clock"
-    private const val ID_BATTERY = "battery"
+    private const val STYLE_NETWORK_SPEED_NUMBER = "TextAppearance.StatusBar.NetWorkSpeedNumber"
     private const val STYLE_CLOCK = "TextAppearance.StatusBar.Clock"
 
     private val leftViews = CopyOnWriteArrayList<View>()
     private val rightViews = CopyOnWriteArrayList<View>()
     private val clockCache = Collections.synchronizedMap(WeakHashMap<View, WeakReference<TextView>>())
-    private val dynamicAlignmentListeners = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<View, Boolean>()))
     @Volatile private var cachedClockRef: WeakReference<TextView>? = null
     @Volatile private var receiverRegistered = false
     @Volatile private var isDozingOrScreenOff = false
@@ -82,6 +95,7 @@ object StatusBarFpsHook {
     @Volatile private var statusBarCustomFontPath = ""
     @Volatile private var cachedCustomTypeface: Typeface? = null
     @Volatile private var lastCustomFontPath: String? = null
+    @Volatile private var lastFpsText = "--"
 
     private var workerThread: HandlerThread? = null
     private var workerHandler: Handler? = null
@@ -120,87 +134,79 @@ object StatusBarFpsHook {
     }
 
     fun init(module: XposedModule, classLoader: ClassLoader) {
-        Log.i(TAG, "StatusBarFpsHook initializing (standalone TextView container injection)")
+        Log.i(TAG, "StatusBarFpsHook initializing (HyperCeiler native StatusBarIconController architecture)")
 
-        // 1. Read initial preferences from local JSON / XML / RemotePreferences
+        // 1. Initial preferences
         loadInitialPrefs(module)
 
-        // 2. Early broadcast receiver registration via Application.onCreate
+        // 2. Early broadcast receiver registration
         setupApplicationHook(module, classLoader)
 
-        // 3. Setup Status Bar containers (Left near clock, Right near battery / system icons)
-        setupStatusBarContainers(module, classLoader)
+        // 3. Right side native hooks (StatusBarIconList + StatusBarIconController + IconManager + NetworkSpeedView)
+        val nsvCls = findClass("com.android.systemui.statusbar.views.NetworkSpeedView", classLoader)
+        if (nsvCls != null) {
+            setupNetworkSpeedViewHooks(module, nsvCls)
+            setupRightSideHooks(module, classLoader, nsvCls)
+        } else {
+            Log.e(TAG, "NetworkSpeedView class not found in SystemUI")
+        }
 
-        // 4. Setup MiuiClock color sync
+        // 4. Left side container hook (near Clock)
+        setupLeftStatusBarContainer(module, classLoader)
+
+        // 5. Clock color & alpha synchronization
         setupClockColorSync(module, classLoader)
 
-        // 5. Start background sampling worker (fixed 2.0s interval, autonomous timestats)
+        // 6. Background sampling worker
         startSamplingWorker()
 
-        // 6. Setup System Icon Area visibility hooks (MiuiCollapsedStatusBarFragment show/hide)
+        // 7. System Icon Area visibility (MiuiCollapsedStatusBarFragment show/hide)
         setupSystemIconAreaVisibility(module, classLoader)
 
-        // 7. Setup Doze / AOD state listener
+        // 8. Doze / AOD state listener
         setupDozeListener(module, classLoader)
     }
 
     private fun loadInitialPrefs(module: XposedModule) {
         var loaded = false
 
-        // Strategy 1: Read JSON from app internal files dir (direct world-readable filesystem access)
+        // Strategy 1: JSON file from internal files dir
         runCatching {
-            val f = java.io.File("/data/user/0/com.cramqin.hyperfps/files/hyperfps_config.json")
-            if (f.exists() && f.canRead()) {
-                val json = org.json.JSONObject(f.readText())
+            val jsonFile = java.io.File("/data/user/0/com.cramqin.hyperfps/files/hyperfps_config.json")
+            if (jsonFile.exists() && jsonFile.canRead()) {
+                val json = org.json.JSONObject(jsonFile.readText())
                 applyJsonConfig(json)
                 loaded = true
-                Log.i(TAG, "Loaded initial config from app files dir: enabled=$isEnabled, pos=$currentPosition")
+                Log.i(TAG, "Loaded config from internal files JSON: enabled=$isEnabled, pos=$currentPosition")
             }
         }
 
-        // Strategy 2: Read JSON from /data/local/tmp/hyperfps_config.json
+        // Strategy 2: Shared prefs XML
         if (!loaded) {
             runCatching {
-                val f = java.io.File("/data/local/tmp/hyperfps_config.json")
-                if (f.exists() && f.canRead()) {
-                    val json = org.json.JSONObject(f.readText())
-                    applyJsonConfig(json)
+                val xmlFile = java.io.File("/data/user/0/com.cramqin.hyperfps/shared_prefs/hyperfps_prefs.xml")
+                if (xmlFile.exists() && xmlFile.canRead()) {
+                    applyXmlConfig(xmlFile.readText())
                     loaded = true
-                    Log.i(TAG, "Loaded initial config from /data/local/tmp: enabled=$isEnabled, pos=$currentPosition")
+                    Log.i(TAG, "Loaded config from shared_prefs XML: enabled=$isEnabled, pos=$currentPosition")
                 }
             }
         }
 
-        // Strategy 3: Read XML from app shared_prefs
-        if (!loaded) {
-            runCatching {
-                val f = java.io.File("/data/user/0/com.cramqin.hyperfps/shared_prefs/hyperfps_prefs.xml")
-                if (f.exists() && f.canRead()) {
-                    applyXmlConfig(f.readText())
-                    loaded = true
-                    Log.i(TAG, "Loaded initial config from app shared_prefs XML: enabled=$isEnabled, pos=$currentPosition")
-                }
-            }
-        }
-
-        // Strategy 4: Xposed RemotePreferences (fallback only if file strategies unreadable)
-        if (!loaded) {
-            runCatching {
-                val remotePrefs = module.getRemotePreferences("hyperfps_prefs")
-                if (remotePrefs != null && remotePrefs.contains("statusbar_enabled")) {
-                    isEnabled = remotePrefs.getBoolean("statusbar_enabled", isEnabled)
-                    currentPosition = remotePrefs.getString("statusbar_position", currentPosition) ?: currentPosition
-                    statusBarFontSize = remotePrefs.getFloat("statusbar_font_size", statusBarFontSize)
-                    statusBarBold = remotePrefs.getBoolean("statusbar_bold", statusBarBold)
-                    statusBarMarginLeft = remotePrefs.getInt("statusbar_margin_left", statusBarMarginLeft)
-                    statusBarMarginRight = remotePrefs.getInt("statusbar_margin_right", statusBarMarginRight)
-                    statusBarVerticalOffset = remotePrefs.getInt("statusbar_vertical_offset", statusBarVerticalOffset)
-                    statusBarFont = remotePrefs.getString("statusbar_font", statusBarFont) ?: statusBarFont
-                    statusBarCustomFontPath = remotePrefs.getString("statusbar_custom_font_path", statusBarCustomFontPath) ?: statusBarCustomFontPath
-                    Log.i(TAG, "Merged remotePrefs: enabled=$isEnabled, pos=$currentPosition")
-                }
-            }.onFailure {
-                Log.w(TAG, "Could not load remote prefs: ${it.message}")
+        // Strategy 3: RemotePreferences via libxposed module
+        runCatching {
+            val remotePrefs = module.getRemotePreferences("hyperfps_prefs")
+            if (remotePrefs != null) {
+                isEnabled = remotePrefs.getBoolean("statusbar_enabled", isEnabled)
+                currentPosition = remotePrefs.getString("statusbar_position", currentPosition) ?: currentPosition
+                statusBarFontSize = remotePrefs.getFloat("statusbar_font_size", statusBarFontSize)
+                statusBarBold = remotePrefs.getBoolean("statusbar_bold", statusBarBold)
+                statusBarMarginLeft = remotePrefs.getInt("statusbar_margin_left", statusBarMarginLeft)
+                statusBarMarginRight = remotePrefs.getInt("statusbar_margin_right", statusBarMarginRight)
+                statusBarVerticalOffset = remotePrefs.getInt("statusbar_vertical_offset", statusBarVerticalOffset)
+                statusBarFont = remotePrefs.getString("statusbar_font", statusBarFont) ?: statusBarFont
+                statusBarCustomFontPath = remotePrefs.getString("statusbar_custom_font_path", statusBarCustomFontPath) ?: statusBarCustomFontPath
+                Log.i(TAG, "Merged remotePrefs: enabled=$isEnabled, pos=$currentPosition")
             }
         }
 
@@ -220,20 +226,21 @@ object StatusBarFpsHook {
     }
 
     private fun applyXmlConfig(xml: String) {
-        val enabledMatch = Regex("""<boolean name="statusbar_enabled" value="(\w+)" />""").find(xml)
-        if (enabledMatch != null) isEnabled = enabledMatch.groupValues[1].toBoolean()
-
-        val posMatch = Regex("""<string name="statusbar_position">(.*?)</string>""").find(xml)
-        if (posMatch != null) currentPosition = posMatch.groupValues[1]
-
-        val sizeMatch = Regex("""<float name="statusbar_font_size" value="(.*?)" />""").find(xml)
-        if (sizeMatch != null) sizeMatch.groupValues[1].toFloatOrNull()?.let { statusBarFontSize = it }
-
-        val boldMatch = Regex("""<boolean name="statusbar_bold" value="(\w+)" />""").find(xml)
-        if (boldMatch != null) statusBarBold = boldMatch.groupValues[1].toBoolean()
-
-        val fontMatch = Regex("""<string name="statusbar_font">(.*?)</string>""").find(xml)
-        if (fontMatch != null) statusBarFont = fontMatch.groupValues[1]
+        Regex("""<boolean name="statusbar_enabled" value="(\w+)" />""").find(xml)?.let {
+            isEnabled = it.groupValues[1].toBoolean()
+        }
+        Regex("""<string name="statusbar_position">(.*?)</string>""").find(xml)?.let {
+            currentPosition = it.groupValues[1]
+        }
+        Regex("""<float name="statusbar_font_size" value="(.*?)" />""").find(xml)?.let {
+            it.groupValues[1].toFloatOrNull()?.let { size -> statusBarFontSize = size }
+        }
+        Regex("""<boolean name="statusbar_bold" value="(\w+)" />""").find(xml)?.let {
+            statusBarBold = it.groupValues[1].toBoolean()
+        }
+        Regex("""<string name="statusbar_font">(.*?)</string>""").find(xml)?.let {
+            statusBarFont = it.groupValues[1]
+        }
     }
 
     private fun setupApplicationHook(module: XposedModule, classLoader: ClassLoader) {
@@ -295,7 +302,7 @@ object StatusBarFpsHook {
                         if (isEnabled && !prevEnabled) {
                             lastTimestatsEnableTime = 0L
                         }
-                        Log.i(TAG, "Broadcast received: isEnabled=$isEnabled, pos=$currentPosition, size=$statusBarFontSize, bold=$statusBarBold, font=$statusBarFont")
+                        Log.i(TAG, "Config updated: enabled=$isEnabled, pos=$currentPosition, size=$statusBarFontSize, bold=$statusBarBold")
                         applyStyleAndLayout()
                         updateVisibilities()
                     }
@@ -323,14 +330,330 @@ object StatusBarFpsHook {
                 appContext.registerReceiver(receiver, filter)
             }
             receiverRegistered = true
-            Log.i(TAG, "Broadcast receiver registered for $ACTION_CONFIG_CHANGED and $ACTION_FPS_UPDATE")
+            Log.i(TAG, "Broadcast receiver registered")
         }.onFailure {
             Log.e(TAG, "Failed to register broadcast receiver", it)
         }
     }
 
-    private fun setupStatusBarContainers(module: XposedModule, classLoader: ClassLoader) {
-        // 1. PhoneStatusBarViewController.onViewAttached
+    // --- Right Side Native Integration Hooks (HyperCeiler Architecture) ---
+
+    private fun isCustomFpsIcon(view: View): Boolean {
+        return view.getTag(TAG_FPS_ICON_KEY) == ICON_TYPE || TAG_RIGHT == view.tag || rightViews.contains(view)
+    }
+
+    private fun setupNetworkSpeedViewHooks(module: XposedModule, nsvCls: Class<*>) {
+        // 1. getSlot() -> return SLOT_NAME ("fps_info")
+        for (m in nsvCls.declaredMethods.filter { it.name == "getSlot" && it.parameterTypes.isEmpty() }) {
+            hookMethod(module, m) { chain ->
+                val nsView = chain.thisObject as? View
+                if (nsView != null && isCustomFpsIcon(nsView)) {
+                    SLOT_NAME
+                } else {
+                    chain.proceed()
+                }
+            }
+        }
+
+        // 2. setVisibleState(state)
+        for (m in nsvCls.declaredMethods.filter { it.name == "setVisibleState" && it.parameterTypes.size == 1 }) {
+            hookMethod(module, m) { chain ->
+                val nsView = chain.thisObject as? View
+                if (nsView != null && isCustomFpsIcon(nsView)) {
+                    val state = chain.args[0] as? Int ?: 0
+                    val visible = state != 2
+                    val number = getField(nsView, FIELD_NETWORK_SPEED_NUMBER_TEXT) as? TextView ?: (nsView as? TextView)
+                    number?.visibility = if (visible) View.VISIBLE else View.GONE
+                    null
+                } else {
+                    chain.proceed()
+                }
+            }
+        }
+
+        // 3. Theme / Resource / Font updates
+        for (m in nsvCls.declaredMethods.filter {
+            it.name in listOf("onDensityOrFontScaleChanged", "onMiuiThemeChanged") || it.name.startsWith("updateResources")
+        }) {
+            hookMethod(module, m) { chain ->
+                val res = chain.proceed()
+                val nsView = chain.thisObject as? View
+                if (nsView != null && isCustomFpsIcon(nsView)) {
+                    val lp = nsView.layoutParams ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                    initStatusbarFpsIcon(nsView.context, lp, nsView)
+                }
+                res
+            }
+        }
+
+        // 4. Dark / Light tint changes
+        for (m in nsvCls.declaredMethods.filter {
+            it.name in listOf("onDarkChanged", "onLightDarkTintChanged", "onDarkChangedWithContrast")
+        }) {
+            hookMethod(module, m) { chain ->
+                val res = chain.proceed()
+                val nsView = chain.thisObject as? View
+                if (nsView != null && isCustomFpsIcon(nsView)) {
+                    syncColorWithClock(nsView)
+                }
+                res
+            }
+        }
+    }
+
+    private fun setupRightSideHooks(module: XposedModule, classLoader: ClassLoader, nsvCls: Class<*>) {
+        setupStatusBarIconList(module, classLoader)
+        setupNetworkSpeedController(module, classLoader)
+        setupStatusBarIconControllerImpl(module, classLoader)
+        setupIconManager(module, classLoader, nsvCls)
+    }
+
+    private fun setupStatusBarIconList(module: XposedModule, classLoader: ClassLoader) {
+        // HyperOS 4.0: CentralSurfacesDependenciesModule_ProvideStatusBarIconListFactory
+        val factoryCls = findClass("com.android.systemui.statusbar.dagger.CentralSurfacesDependenciesModule_ProvideStatusBarIconListFactory", classLoader)
+        if (factoryCls != null) {
+            for (m in factoryCls.declaredMethods.filter { it.name == "provideStatusBarIconList" }) {
+                hookMethod(module, m) { chain ->
+                    val result = chain.proceed()
+                    if (result != null) {
+                        setupOS4Slots(result)
+                    }
+                    result
+                }
+            }
+        }
+
+        // Pre-OS4 / AOSP: StatusBarIconList constructor
+        val sbiListCls = findClass("com.android.systemui.statusbar.phone.ui.StatusBarIconList", classLoader)
+            ?: findClass("com.android.systemui.statusbar.phone.StatusBarIconList", classLoader)
+        if (sbiListCls != null) {
+            for (ctor in sbiListCls.declaredConstructors.filter { it.parameterTypes.size == 1 && it.parameterTypes[0] == Array<String>::class.java }) {
+                hookConstructor(module, ctor) { chain ->
+                    val slots = chain.args[0] as? Array<String>
+                    if (slots != null) {
+                        val slotList = ArrayList(slots.toList())
+                        if (!slotList.contains(SLOT_NAME)) {
+                            val batteryIndex = slotList.indexOf("battery_info")
+                            val netSpeedIndex = slotList.indexOf("network_speed")
+                            val targetIndex = maxOf(batteryIndex, netSpeedIndex)
+                            if (targetIndex >= 0) {
+                                slotList.add(targetIndex + 1, SLOT_NAME)
+                            } else {
+                                slotList.add(SLOT_NAME)
+                            }
+                            chain.args[0] = slotList.toTypedArray()
+                        }
+                    }
+                    chain.proceed()
+                }
+            }
+        }
+    }
+
+    private fun setupOS4Slots(statusBarIconList: Any) {
+        runCatching {
+            // Ensure slot object exists
+            callMethod(statusBarIconList, "findOrInsertSlot", SLOT_NAME)
+
+            val slots = getField(statusBarIconList, "mSlots") as? MutableList<Any> ?: return
+            val fpsSlot = slots.firstOrNull { (getField(it, "mName") as? String) == SLOT_NAME } ?: return
+            slots.remove(fpsSlot)
+
+            val batteryIndex = slots.indexOfFirst { (getField(it, "mName") as? String) == "battery_info" }
+            val netSpeedIndex = slots.indexOfFirst { (getField(it, "mName") as? String) == "network_speed" }
+            val targetIndex = maxOf(batteryIndex, netSpeedIndex)
+            if (targetIndex >= 0) {
+                slots.add(targetIndex + 1, fpsSlot)
+            } else {
+                slots.add(fpsSlot)
+            }
+            Log.i(TAG, "OS4 status bar slots: $SLOT_NAME positioned at index ${targetIndex + 1}")
+        }.onFailure {
+            Log.w(TAG, "setupOS4Slots failed", it)
+        }
+    }
+
+    private fun setupNetworkSpeedController(module: XposedModule, classLoader: ClassLoader) {
+        val nscCls = findClass("com.android.systemui.statusbar.policy.NetworkSpeedController", classLoader) ?: return
+        for (ctor in nscCls.declaredConstructors) {
+            hookConstructor(module, ctor) { chain ->
+                val res = chain.proceed()
+                val iconController = getField(chain.thisObject, "mStatusBarIconController")
+                if (iconController != null) {
+                    registerIconToController(classLoader, iconController)
+                }
+                res
+            }
+        }
+    }
+
+    private fun registerIconToController(classLoader: ClassLoader, iconController: Any) {
+        runCatching {
+            callMethod(iconController, "setIcon", null, SLOT_NAME, 0)
+        }.onFailure {
+            runCatching {
+                val slotIndex = callMethod(iconController, "getSlotIndex", SLOT_NAME) as? Int ?: 0
+                val sbHolderCls = findClass("com.android.systemui.statusbar.phone.StatusBarIconHolder", classLoader)
+                if (sbHolderCls != null) {
+                    val holder = sbHolderCls.declaredConstructors.firstOrNull { it.parameterTypes.isEmpty() }?.newInstance()
+                    if (holder != null) {
+                        setField(holder, "type", ICON_TYPE)
+                        setField(holder, "mType", ICON_TYPE)
+                        callMethod(iconController, "setIcon", slotIndex, holder)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun setupStatusBarIconControllerImpl(module: XposedModule, classLoader: ClassLoader) {
+        val sbicImplCls = findClass("com.android.systemui.statusbar.phone.ui.StatusBarIconControllerImpl", classLoader)
+            ?: findClass("com.android.systemui.statusbar.phone.StatusBarIconControllerImpl", classLoader)
+            ?: return
+
+        for (m in sbicImplCls.declaredMethods.filter { it.name == "setIcon" && it.parameterTypes.size == 2 }) {
+            hookMethod(module, m) { chain ->
+                val slotName = chain.args[0] as? String
+                if (slotName == SLOT_NAME) {
+                    val iconHolder = chain.args[1]
+                    if (iconHolder != null) {
+                        setField(iconHolder, "type", ICON_TYPE)
+                        setField(iconHolder, "mType", ICON_TYPE)
+                    }
+                }
+                chain.proceed()
+            }
+        }
+    }
+
+    private fun setupIconManager(module: XposedModule, classLoader: ClassLoader, nsvCls: Class<*>) {
+        val iconManagerCls = findClass("com.android.systemui.statusbar.phone.ui.IconManager", classLoader)
+            ?: findClass("com.android.systemui.statusbar.phone.StatusBarIconController\$IconManager", classLoader)
+            ?: return
+
+        for (m in iconManagerCls.declaredMethods.filter { it.name == "addHolder" && it.parameterTypes.size == 4 }) {
+            hookMethod(module, m) { chain ->
+                val iconHolder = chain.args[3]
+                if (iconHolder != null) {
+                    val type = (getField(iconHolder, "type") as? Int)
+                        ?: (getField(iconHolder, "mType") as? Int)
+                        ?: -1
+                    if (type == ICON_TYPE) {
+                        return@hookMethod handleIconManagerAddHolder(chain, nsvCls)
+                    }
+                }
+                chain.proceed()
+            }
+        }
+    }
+
+    private fun handleIconManagerAddHolder(chain: XposedInterface.Chain, nsvCls: Class<*>): View {
+        val mContext = getField(chain.thisObject, "mContext") as Context
+        val lp = runCatching { callMethod(chain.thisObject, "onCreateLayoutParams") as LinearLayout.LayoutParams }
+            .getOrElse { LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT) }
+        val mGroup = getField(chain.thisObject, "mGroup") as ViewGroup
+        val existing = mGroup.findViewWithTag<View>(TAG_RIGHT)
+        if (existing != null) {
+            if (!rightViews.contains(existing)) {
+                rightViews.add(existing)
+            }
+            return existing
+        }
+        val iconView = createStatusbarFpsIcon(nsvCls, mContext, lp)
+        val index = (chain.args[0] as? Int ?: 0).coerceIn(0, mGroup.childCount)
+        mGroup.addView(iconView, index)
+        rightViews.add(iconView)
+        Log.i(TAG, "Added native NetworkSpeedView to IconManager group (childCount=${mGroup.childCount})")
+        updateVisibilities()
+        return iconView
+    }
+
+    private fun createStatusbarFpsIcon(
+        nsvCls: Class<*>,
+        mContext: Context,
+        lp: ViewGroup.LayoutParams
+    ): View {
+        val constructors = nsvCls.declaredConstructors
+        val constructor = constructors.firstOrNull { it.parameterTypes.size == 1 && it.parameterTypes[0] == Context::class.java }
+            ?: constructors.firstOrNull { it.parameterTypes.size == 2 }
+            ?: constructors.first()
+        constructor.isAccessible = true
+
+        val iconView = if (constructor.parameterTypes.size == 1) {
+            constructor.newInstance(mContext) as ViewGroup
+        } else {
+            constructor.newInstance(mContext, null) as ViewGroup
+        }
+
+        iconView.tag = TAG_RIGHT
+        iconView.setTag(TAG_FPS_ICON_KEY, ICON_TYPE)
+        iconView.layoutParams = lp
+
+        val number = TextView(mContext).apply {
+            tag = TAG_NETWORK_SPEED_NUMBER
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            isSingleLine = true
+        }
+        iconView.addView(number)
+
+        val unit = TextView(mContext).apply {
+            tag = TAG_NETWORK_SPEED_UNIT
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 0)
+            visibility = View.GONE
+            isSingleLine = true
+        }
+        iconView.addView(unit)
+
+        setField(iconView, FIELD_CONTAINER, number)
+        setField(iconView, FIELD_NETWORK_SPEED_NUMBER_TEXT, number)
+        setField(iconView, FIELD_NETWORK_SPEED_UNIT_TEXT, unit)
+        setField(iconView, FIELD_VISIBLE_BY_CONTROLLER, true)
+
+        runCatching {
+            iconView.javaClass.declaredMethods.filter { it.name.startsWith("updateResources") }.forEach {
+                it.isAccessible = true
+                it.invoke(iconView)
+            }
+        }
+
+        initStatusbarFpsIcon(mContext, lp, iconView)
+        return iconView
+    }
+
+    private fun initStatusbarFpsIcon(
+        mContext: Context,
+        lp: ViewGroup.LayoutParams,
+        iconView: View
+    ) {
+        val iconTextView = getField(iconView, FIELD_NETWORK_SPEED_NUMBER_TEXT) as? TextView
+            ?: (iconView as? TextView) ?: return
+
+        val res = mContext.resources
+        val styleId = res.getIdentifier(STYLE_NETWORK_SPEED_NUMBER, "style", PKG_SYSTEMUI)
+            .takeIf { it != 0 }
+            ?: res.getIdentifier(STYLE_CLOCK, "style", PKG_SYSTEMUI)
+        if (styleId != 0) {
+            iconTextView.setTextAppearance(styleId)
+        }
+        syncColorWithClock(iconView)
+
+        iconTextView.typeface = resolveStatusBarTypeface()
+        iconTextView.isSingleLine = true
+        iconTextView.textSize = statusBarFontSize
+
+        val density = res.displayMetrics?.density ?: 2.75f
+        val leftMarginPx = (statusBarMarginLeft * density).toInt()
+        val rightMarginPx = (statusBarMarginRight * density).toInt()
+        val topMarginPx = if (statusBarVerticalOffset != 0) (statusBarVerticalOffset * density).toInt() else 0
+
+        iconTextView.setPaddingRelative(leftMarginPx, topMarginPx, rightMarginPx, 0)
+        iconTextView.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+    }
+
+    // --- Left Side Container Hook ---
+
+    private fun setupLeftStatusBarContainer(module: XposedModule, classLoader: ClassLoader) {
         val controllerCls = findClass("com.android.systemui.statusbar.phone.PhoneStatusBarViewController", classLoader)
         if (controllerCls != null) {
             for (m in controllerCls.declaredMethods.filter { it.name == "onViewAttached" && it.parameterTypes.isEmpty() }) {
@@ -342,8 +665,7 @@ object StatusBarFpsHook {
                         ?: (chain.thisObject as? ViewGroup)
                     val clockView = (getField(controller, "clock") as? View) ?: (getField(controller, FIELD_M_CLOCK_VIEW) as? View)
                     val startSide = getField(controller, "startSideContainer") as? ViewGroup
-                    val endSide = getField(controller, "endSideContainer") as? ViewGroup
-                    val context = statusBarView?.context ?: clockView?.context ?: startSide?.context ?: endSide?.context
+                    val context = statusBarView?.context ?: clockView?.context ?: startSide?.context
 
                     if (context != null) {
                         registerReceiverWithContext(context)
@@ -351,18 +673,13 @@ object StatusBarFpsHook {
                         val clockId = resIds.getIdentifier(ID_CLOCK, "id", PKG_SYSTEMUI)
                         val resolvedClock = clockView ?: if (clockId != 0 && statusBarView != null) statusBarView.findViewById(clockId) else null
                         val leftContainer = startSide ?: (resolvedClock?.parent as? ViewGroup)
-                        injectToLeftContainer(leftViews, context, leftContainer, resolvedClock)
-
-                        val statusBarScope = statusBarView ?: (leftContainer?.parent as? View) ?: leftContainer?.rootView ?: endSide?.rootView
-                        val (rightContainer, anchorChild) = resolveRightTarget(statusBarScope, context, endSide)
-                        injectToRightContainer(rightViews, context, rightContainer, anchorChild)
+                        injectToLeftContainer(context, leftContainer, resolvedClock)
                     }
                     res
                 }
             }
         }
 
-        // 2. MiuiCollapsedStatusBarFragment / CollapsedStatusBarFragment
         for (fName in listOf("com.android.systemui.statusbar.phone.MiuiCollapsedStatusBarFragment", "com.android.systemui.statusbar.phone.CollapsedStatusBarFragment")) {
             val fCls = findClass(fName, classLoader) ?: continue
             for (m in fCls.declaredMethods.filter { (it.name == "initMiuiViewsOnViewCreated" || it.name == "onViewCreated") && it.parameterTypes.isNotEmpty() }) {
@@ -377,87 +694,15 @@ object StatusBarFpsHook {
                         val clockId = resIds.getIdentifier(ID_CLOCK, "id", PKG_SYSTEMUI)
                         val clockView = (getField(fragment, FIELD_M_CLOCK_VIEW) as? View) ?: if (clockId != 0 && rootView != null) rootView.findViewById(clockId) else null
                         val leftContainer = clockView?.parent as? ViewGroup
-                        injectToLeftContainer(leftViews, context, leftContainer, clockView)
-
-                        val statusBarScope = (leftContainer?.parent as? View) ?: rootView
-                        val (rightContainer, anchorChild) = resolveRightTarget(statusBarScope, context, null)
-                        injectToRightContainer(rightViews, context, rightContainer, anchorChild)
+                        injectToLeftContainer(context, leftContainer, clockView)
                     }
                     res
                 }
             }
         }
-
-        // 3. MiuiPhoneStatusBarView / PhoneStatusBarView constructors and inflate
-        for (vName in listOf("com.android.systemui.statusbar.phone.MiuiPhoneStatusBarView", "com.android.systemui.statusbar.phone.PhoneStatusBarView")) {
-            val vCls = findClass(vName, classLoader) ?: continue
-            for (ctor in vCls.declaredConstructors) {
-                hookConstructor(module, ctor) { chain ->
-                    val res = chain.proceed()
-                    val view = chain.thisObject as? ViewGroup ?: return@hookConstructor res
-                    view.post {
-                        val context = view.context ?: return@post
-                        registerReceiverWithContext(context)
-                        val resIds = context.resources
-                        val clockId = resIds.getIdentifier(ID_CLOCK, "id", PKG_SYSTEMUI)
-                        val clockView = if (clockId != 0) view.findViewById<View>(clockId) else null
-                        val leftContainer = clockView?.parent as? ViewGroup
-                        injectToLeftContainer(leftViews, context, leftContainer, clockView)
-
-                        val (rightContainer, anchorChild) = resolveRightTarget(view, context, null)
-                        injectToRightContainer(rightViews, context, rightContainer, anchorChild)
-                    }
-                    res
-                }
-            }
-        }
-    }
-
-    private fun findViewByClassName(root: View?, className: String): View? {
-        if (root == null) return null
-        if (root.javaClass.name.contains(className)) return root
-        if (root is ViewGroup) {
-            for (i in 0 until root.childCount) {
-                val child = root.getChildAt(i)
-                val found = findViewByClassName(child, className)
-                if (found != null) return found
-            }
-        }
-        return null
-    }
-
-    private fun resolveRightTarget(
-        scopeView: View?,
-        context: Context,
-        fallbackEndSide: ViewGroup?
-    ): Pair<ViewGroup?, View?> {
-        val res = context.resources
-
-        // 1. Homescreen status bar: Find MiuiNotificationStatusContainer
-        val notifContainer = findViewByClassName(scopeView, "MiuiNotificationStatusContainer")
-        if (notifContainer != null) {
-            val parent = notifContainer.parent as? ViewGroup
-            if (parent is LinearLayout) {
-                return Pair(parent, notifContainer)
-            }
-            if (parent != null) {
-                return Pair(parent, notifContainer)
-            }
-        }
-
-        // 2. Lockscreen status bar (keyguard_status_bar): status_icon_area (LinearLayout)
-        val statusIconAreaId = res.getIdentifier("status_icon_area", "id", PKG_SYSTEMUI)
-        val statusIconArea = if (statusIconAreaId != 0) scopeView?.findViewById<ViewGroup>(statusIconAreaId) else null
-        if (statusIconArea != null) {
-            val systemIcons = statusIconArea.findViewById<View>(res.getIdentifier("system_icons", "id", PKG_SYSTEMUI))
-            return Pair(statusIconArea, systemIcons ?: (if (statusIconArea.childCount > 0) statusIconArea.getChildAt(0) else null))
-        }
-
-        return Pair(null, null)
     }
 
     private fun injectToLeftContainer(
-        targetList: CopyOnWriteArrayList<View>,
         context: Context,
         targetContainer: ViewGroup?,
         clockView: View?
@@ -465,8 +710,9 @@ object StatusBarFpsHook {
         val container = targetContainer ?: return
         val existing = container.findViewWithTag<View>(TAG_LEFT)
         if (existing != null) {
-            if (!targetList.contains(existing)) targetList.add(existing)
+            if (!leftViews.contains(existing)) leftViews.add(existing)
             syncColorWithClock(existing)
+            applyStyleToView(existing)
             return
         }
 
@@ -479,244 +725,10 @@ object StatusBarFpsHook {
             container.childCount
         }
         container.addView(fpsView, index)
-        targetList.add(fpsView)
+        leftViews.add(fpsView)
         syncColorWithClock(fpsView)
-        Log.i(TAG, "Injected $TAG_LEFT into left container $container at index $index")
+        Log.i(TAG, "Injected $TAG_LEFT into left container at index $index")
         updateVisibilities()
-    }
-
-    private fun injectToRightContainer(
-        targetList: CopyOnWriteArrayList<View>,
-        context: Context,
-        targetContainer: ViewGroup?,
-        anchorChild: View?
-    ) {
-        val container = targetContainer ?: return
-        container.clipChildren = false
-        (container.parent as? ViewGroup)?.clipChildren = false
-
-        val desiredIndex = if (anchorChild != null && anchorChild.parent === container) {
-            container.indexOfChild(anchorChild).coerceIn(0, container.childCount)
-        } else {
-            0
-        }
-
-        val existing = container.findViewWithTag<View>(TAG_RIGHT)
-        if (existing != null) {
-            val currentIndex = container.indexOfChild(existing)
-            if (currentIndex != desiredIndex && desiredIndex >= 0) {
-                container.removeView(existing)
-                container.addView(existing, desiredIndex.coerceIn(0, container.childCount))
-                Log.i(TAG, "Re-positioned $TAG_RIGHT in $container to index $desiredIndex (before anchor $anchorChild)")
-            }
-            if (!targetList.contains(existing)) targetList.add(existing)
-            syncColorWithClock(existing)
-            applyStyleToView(existing)
-            setupDynamicAlignment(existing, anchorChild)
-            return
-        }
-
-        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        val fpsView = createFpsTextView(context, lp).apply { tag = TAG_RIGHT }
-
-        container.addView(fpsView, desiredIndex)
-        targetList.add(fpsView)
-        syncColorWithClock(fpsView)
-        Log.i(TAG, "Injected $TAG_RIGHT into right container $container at index $desiredIndex (before anchor $anchorChild)")
-        setupDynamicAlignment(fpsView, anchorChild)
-        updateVisibilities()
-    }
-
-    private fun setupDynamicAlignment(fpsView: View, anchorChild: View?) {
-        if (!dynamicAlignmentListeners.add(fpsView)) return
-
-        fpsView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            updateRightViewDynamicOffset(fpsView)
-        }
-
-        (fpsView.parent as? ViewGroup)?.let { parent ->
-            if (dynamicAlignmentListeners.add(parent)) {
-                parent.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-                    updateRightViewDynamicOffset(fpsView)
-                }
-            }
-        }
-
-        (anchorChild as? ViewGroup)?.let { anchor ->
-            if (dynamicAlignmentListeners.add(anchor)) {
-                anchor.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-                    updateRightViewDynamicOffset(fpsView)
-                }
-            }
-        }
-
-        val root = fpsView.rootView
-        if (root != null) {
-            findStatusIconsContainer(root)?.let { si ->
-                if (dynamicAlignmentListeners.add(si)) {
-                    si.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-                        updateRightViewDynamicOffset(fpsView)
-                    }
-                }
-            }
-
-            findBatteryContainer(root)?.let { bc ->
-                if (dynamicAlignmentListeners.add(bc)) {
-                    bc.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-                        updateRightViewDynamicOffset(fpsView)
-                    }
-                }
-            }
-        }
-
-        fpsView.post {
-            updateRightViewDynamicOffset(fpsView)
-        }
-    }
-
-    private fun findStatusIconsContainer(root: View): ViewGroup? {
-        findViewByClassName(root, "MiuiStatusIconContainer")?.let { return it as? ViewGroup }
-        findViewByClassName(root, "StatusIconContainer")?.let { return it as? ViewGroup }
-        val id = root.resources?.getIdentifier("statusIcons", "id", PKG_SYSTEMUI) ?: 0
-        if (id != 0) {
-            root.findViewById<ViewGroup>(id)?.let { return it }
-        }
-        return null
-    }
-
-    private fun findBatteryContainer(root: View): ViewGroup? {
-        findViewByClassName(root, "MiuiStatusBatteryContainer")?.let { return it as? ViewGroup }
-        findViewByClassName(root, "BatteryMeterView")?.let { (it.parent as? ViewGroup)?.let { p -> return p } }
-        val id = root.resources?.getIdentifier("battery", "id", PKG_SYSTEMUI) ?: 0
-        if (id != 0) {
-            root.findViewById<ViewGroup>(id)?.let { return it }
-        }
-        return null
-    }
-
-    private fun isIconActuallyVisible(view: View): Boolean {
-        if (view.visibility != View.VISIBLE || view.alpha < 0.1f) return false
-        if (view.width <= 0 || view.height <= 0) return false
-
-        // Check isIconVisible()
-        runCatching {
-            val m = view.javaClass.methods.firstOrNull { it.name == "isIconVisible" && it.parameterCount == 0 }
-            if (m != null && m.invoke(view) == false) return false
-        }
-
-        // Check getVisibleState() (STATE_ICON = 0, STATE_DOT = 1, STATE_HIDDEN = 2)
-        runCatching {
-            val m = view.javaClass.methods.firstOrNull { it.name == "getVisibleState" && it.parameterCount == 0 }
-            if (m != null && (m.invoke(view) as? Int) == 2) return false
-        }
-
-        // Check TextView text content
-        if (view is TextView) {
-            if (view.text.isNullOrBlank()) return false
-        }
-
-        // Check ImageView drawable
-        if (view is android.widget.ImageView) {
-            if (view.drawable == null) return false
-        }
-
-        return true
-    }
-
-    private fun collectCandidateIcons(root: View, screenWidth: Int): List<View> {
-        val icons = mutableListOf<View>()
-        val halfScreen = (screenWidth * 0.45f).toInt()
-
-        fun checkAndAdd(view: View) {
-            if (view.visibility != View.VISIBLE || view.alpha < 0.1f || view.width <= 0) return
-            if (view.tag == TAG_RIGHT || view.tag == TAG_LEFT) return
-
-            val cName = view.javaClass.simpleName
-            // If view is a ViewGroup container, inspect its children recursively; never add the container itself!
-            if (view is ViewGroup && (view.childCount > 0 || cName.contains("Container") || cName.contains("Area") || cName.contains("Layout"))) {
-                for (i in 0 until view.childCount) {
-                    val child = view.getChildAt(i) ?: continue
-                    checkAndAdd(child)
-                }
-                return
-            }
-
-            if (!isIconActuallyVisible(view)) return
-            val loc = IntArray(2)
-            view.getLocationOnScreen(loc)
-            if (loc[0] >= halfScreen && loc[0] < screenWidth) {
-                icons.add(view)
-            }
-        }
-
-        // 1. Status icons container (WiFi, Signal, BT, Speed, HyperCeiler temp)
-        findStatusIconsContainer(root)?.let { checkAndAdd(it) }
-
-        // 2. Battery container
-        findBatteryContainer(root)?.let { checkAndAdd(it) }
-
-        // 3. Lockscreen status icon area
-        val lockAreaId = root.resources?.getIdentifier("status_icon_area", "id", PKG_SYSTEMUI) ?: 0
-        if (lockAreaId != 0) {
-            val lockArea = root.findViewById<ViewGroup>(lockAreaId)
-            if (lockArea != null) checkAndAdd(lockArea)
-        }
-
-        return icons
-    }
-
-    private fun updateRightViewDynamicOffset(fpsView: View) {
-        if (!isEnabled || currentPosition != "right" || isDozingOrScreenOff) return
-        if (fpsView.visibility != View.VISIBLE || fpsView.width <= 0 || !fpsView.isAttachedToWindow) return
-        val root = fpsView.rootView ?: return
-        val parent = fpsView.parent as? View ?: return
-        val screenWidth = root.width.takeIf { it > 0 } ?: fpsView.resources.displayMetrics.widthPixels
-
-        val candidateIcons = collectCandidateIcons(root, screenWidth)
-        if (candidateIcons.isEmpty()) return
-
-        val loc = IntArray(2)
-        var minIconX: Int? = null
-        for (icon in candidateIcons) {
-            icon.getLocationOnScreen(loc)
-            val x = loc[0]
-            if (minIconX == null || x < minIconX) {
-                minIconX = x
-            }
-        }
-
-        if (minIconX == null) return
-
-        val parentLoc = IntArray(2)
-        parent.getLocationOnScreen(parentLoc)
-        val baseScreenX = parentLoc[0] + fpsView.left
-
-        val density = fpsView.resources.displayMetrics.density
-        val gapPx = (maxOf(statusBarMarginRight, 2) * density).toInt()
-
-        val targetLeft = minIconX - gapPx - fpsView.width
-        val desiredTranslationX = (targetLeft - baseScreenX).toFloat()
-
-        val currentTransX = fpsView.translationX
-        val diff = java.lang.Math.abs(currentTransX - desiredTranslationX)
-        if (diff > 0.5f) {
-            if (fpsView.visibility != View.VISIBLE || currentTransX == 0f) {
-                fpsView.translationX = desiredTranslationX
-            } else {
-                fpsView.animate()
-                    .translationX(desiredTranslationX)
-                    .setDuration(180)
-                    .setInterpolator(android.view.animation.DecelerateInterpolator())
-                    .start()
-            }
-            Log.i(TAG, "DynamicAlign: icons=${candidateIcons.size}, minIconX=$minIconX, desiredTransX=$desiredTranslationX, diff=$diff")
-            for (icon in candidateIcons) {
-                val l = IntArray(2)
-                icon.getLocationOnScreen(l)
-                val textInfo = if (icon is TextView) " text='${icon.text}'" else ""
-                Log.i(TAG, "  icon: ${icon.javaClass.simpleName}, x=${l[0]}, w=${icon.width}$textInfo")
-            }
-        }
     }
 
     private fun createFpsTextView(context: Context, lp: ViewGroup.LayoutParams): TextView {
@@ -729,7 +741,7 @@ object StatusBarFpsHook {
             typeface = resolveStatusBarTypeface()
             setTextColor(Color.WHITE)
             alpha = 1.0f
-            text = "--"
+            text = lastFpsText
         }
         val clockStyleId = context.resources.getIdentifier(STYLE_CLOCK, "style", PKG_SYSTEMUI)
         if (clockStyleId != 0) {
@@ -743,52 +755,32 @@ object StatusBarFpsHook {
     private fun applyStyleAndLayout() {
         mainHandler.post {
             for (v in leftViews) applyStyleToView(v)
-            for (v in rightViews) applyStyleToView(v)
+            for (v in rightViews) {
+                val lp = v.layoutParams ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                initStatusbarFpsIcon(v.context, lp, v)
+            }
         }
     }
 
     private fun applyStyleToView(view: View) {
         val tv = view as? TextView ?: return
         val density = tv.resources?.displayMetrics?.density ?: 2.75f
-        val isKeyguard = tv.rootView?.javaClass?.name?.contains("Keyguard", ignoreCase = true) == true
-            || tv.parent?.javaClass?.name?.contains("Keyguard", ignoreCase = true) == true
-        val safeLeftMargin = if (isKeyguard && tv.tag == TAG_RIGHT) maxOf(statusBarMarginLeft, 10) else statusBarMarginLeft
-        val safeRightMargin = maxOf(statusBarMarginRight, 2)
+        val leftPx = (statusBarMarginLeft * density).toInt()
+        val rightPx = (statusBarMarginRight * density).toInt()
 
-        val leftPx = (safeLeftMargin * density).toInt()
-        val rightPx = (safeRightMargin * density).toInt()
-
-        tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, statusBarFontSize)
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, statusBarFontSize)
         tv.typeface = resolveStatusBarTypeface()
         tv.translationY = statusBarVerticalOffset * density
-
-        if (tv.tag == TAG_RIGHT) {
-            tv.setPaddingRelative(0, 0, 0, 0)
-        } else {
-            tv.setPaddingRelative(leftPx, 0, rightPx, 0)
-        }
+        tv.setPaddingRelative(leftPx, 0, rightPx, 0)
 
         val lp = tv.layoutParams as? ViewGroup.MarginLayoutParams
-        if (lp != null) {
-            if (tv.tag == TAG_RIGHT) {
-                if (lp.leftMargin != 0 || lp.rightMargin != 0) {
-                    lp.leftMargin = 0
-                    lp.rightMargin = 0
-                    tv.layoutParams = lp
-                }
-            } else {
-                if (lp.leftMargin != leftPx || lp.rightMargin != rightPx) {
-                    lp.leftMargin = leftPx
-                    lp.rightMargin = rightPx
-                    tv.layoutParams = lp
-                }
-            }
+        if (lp != null && (lp.leftMargin != leftPx || lp.rightMargin != rightPx)) {
+            lp.leftMargin = leftPx
+            lp.rightMargin = rightPx
+            tv.layoutParams = lp
         }
         syncColorWithClock(tv)
         tv.requestLayout()
-        if (tv.tag == TAG_RIGHT) {
-            tv.post { updateRightViewDynamicOffset(tv) }
-        }
     }
 
     private fun setupClockColorSync(module: XposedModule, classLoader: ClassLoader) {
@@ -809,7 +801,6 @@ object StatusBarFpsHook {
                         if (clock != null) {
                             mainHandler.post {
                                 cachedClockRef = WeakReference(clock)
-                                ensureInjectedFromClock(clock)
                                 for (v in leftViews) syncColorWithClock(v, clock)
                                 for (v in rightViews) syncColorWithClock(v, clock)
                             }
@@ -856,7 +847,10 @@ object StatusBarFpsHook {
     }
 
     private fun setupDozeListener(module: XposedModule, classLoader: ClassLoader) {
-        val sscCls = findClass("com.android.systemui.statusbar.StatusBarStateControllerImpl", classLoader) ?: return
+        val sscCls = findClass("com.android.systemui.statusbar.SysuiStatusBarStateController", classLoader)
+            ?: findClass("com.android.systemui.statusbar.StatusBarStateControllerImpl", classLoader)
+            ?: return
+
         for (m in sscCls.declaredMethods.filter { it.name == "setIsDozing" }) {
             hookMethod(module, m) { chain ->
                 val res = chain.proceed()
@@ -865,7 +859,6 @@ object StatusBarFpsHook {
                     mainHandler.post {
                         if (!isDozingOrScreenOff) {
                             isDozingOrScreenOff = true
-                            Log.i(TAG, "Dozing state changed (setIsDozing=true): hide")
                             updateVisibilities()
                         }
                     }
@@ -880,13 +873,11 @@ object StatusBarFpsHook {
                 if (amount >= 0.99f && !isDozingOrScreenOff) {
                     mainHandler.post {
                         isDozingOrScreenOff = true
-                        Log.i(TAG, "Dozing state changed (setDozeAmount=$amount): hide")
                         updateVisibilities()
                     }
                 } else if (amount <= 0.05f && isDozingOrScreenOff) {
                     mainHandler.post {
                         isDozingOrScreenOff = false
-                        Log.i(TAG, "Dozing state changed (setDozeAmount=$amount): wake transition finished, show")
                         updateVisibilities()
                     }
                 }
@@ -895,208 +886,139 @@ object StatusBarFpsHook {
         }
     }
 
-    private fun ensureInjectedFromClock(clock: TextView) {
-        if (!clock.isAttachedToWindow) return
-        var p = clock.parent as? View
-        val pName = p?.javaClass?.name ?: ""
-        if (pName.contains("Header") || pName.contains("QS") || pName.contains("ConstraintLayout") || pName.contains("carrier", ignoreCase = true)) {
-            return
-        }
-        val context = clock.context ?: return
-        registerReceiverWithContext(context)
-
-        var scope: View? = null
-        for (i in 0 until 6) {
-            if (p == null) break
-            val (rc, _) = resolveRightTarget(p, context, null)
-            if (rc != null) {
-                scope = p
-                break
-            }
-            p = p.parent as? View
-        }
-        if (scope == null) return
-
-        val leftContainer = clock.parent as? ViewGroup
-        if (leftContainer != null && leftContainer.findViewWithTag<View>(TAG_LEFT) == null) {
-            injectToLeftContainer(leftViews, context, leftContainer, clock)
-        }
-
-        val (rightContainer, anchorChild) = resolveRightTarget(scope, context, null)
-        if (rightContainer != null && rightContainer.findViewWithTag<View>(TAG_RIGHT) == null) {
-            injectToRightContainer(rightViews, context, rightContainer, anchorChild)
-        }
-    }
-
     private fun syncColorWithClock(view: View, clockView: TextView? = null) {
-        val tv = view as? TextView ?: return
-        tv.typeface = resolveStatusBarTypeface()
+        val number = getField(view, FIELD_NETWORK_SPEED_NUMBER_TEXT) as? TextView
+            ?: (view as? TextView) ?: return
 
-        val clock = clockView ?: findCachedClock(tv)
+        number.typeface = resolveStatusBarTypeface()
+
+        val clock = clockView ?: findCachedClock(view)
         if (clock != null) {
             val colors = clock.textColors
             val curColor = clock.currentTextColor
             if (colors != null) {
-                tv.setTextColor(colors)
+                number.setTextColor(colors)
             } else if (curColor != 0) {
-                tv.setTextColor(curColor)
+                number.setTextColor(curColor)
             } else {
-                tv.setTextColor(Color.WHITE)
+                number.setTextColor(Color.WHITE)
             }
             val clockAlpha = clock.alpha
-            if (java.lang.Math.abs(tv.alpha - clockAlpha) > 0.01f) {
-                tv.alpha = clockAlpha
+            if (java.lang.Math.abs(view.alpha - clockAlpha) > 0.01f) {
+                view.alpha = clockAlpha
             }
         } else {
-            tv.setTextColor(Color.WHITE)
-            tv.alpha = 1.0f
+            number.setTextColor(Color.WHITE)
         }
     }
 
     private fun findCachedClock(iconView: View): TextView? {
+        val container = iconView.parent as? ViewGroup ?: return cachedClockRef?.get()
         synchronized(clockCache) {
             clockCache[iconView]?.get()?.let { cached ->
                 if (cached.isAttachedToWindow) return cached
                 clockCache.remove(iconView)
             }
-            cachedClockRef?.get()?.let { cached ->
-                if (cached.isAttachedToWindow) {
-                    clockCache[iconView] = WeakReference(cached)
-                    return cached
-                }
-                cachedClockRef = null
-            }
-            for (lv in leftViews) {
-                clockCache[lv]?.get()?.let { cached ->
-                    if (cached.isAttachedToWindow) {
-                        clockCache[iconView] = WeakReference(cached)
-                        cachedClockRef = WeakReference(cached)
-                        return cached
+
+            var p: View? = container
+            while (p != null) {
+                val clockId = p.resources?.getIdentifier(ID_CLOCK, "id", PKG_SYSTEMUI) ?: 0
+                if (clockId != 0) {
+                    val clock = p.findViewById<TextView>(clockId)
+                    if (clock != null) {
+                        clockCache[iconView] = WeakReference(clock)
+                        return clock
                     }
                 }
+                p = p.parent as? View
             }
-
-            val res = iconView.resources ?: return null
-            val clockId = res.getIdentifier(ID_CLOCK, "id", PKG_SYSTEMUI)
-            if (clockId == 0) return null
-
-            val container = iconView.parent as? ViewGroup
-            var clock = container?.findViewById<TextView>(clockId)
-            if (clock == null || clock.width == 0 || clock.alpha < 0.1f) {
-                clock = iconView.rootView?.findViewById<TextView>(clockId)
-            }
-            if (clock != null && clock.width > 0 && clock.alpha > 0.1f) {
-                val ref = WeakReference(clock)
-                clockCache[iconView] = ref
-                cachedClockRef = ref
-            }
-            return clock
+            return cachedClockRef?.get()
         }
     }
 
     private fun updateVisibilities() {
         mainHandler.post {
-            leftViews.removeAll { it.parent == null }
-            rightViews.removeAll { it.parent == null }
-
-            val shouldHide = isDozingOrScreenOff
-            for (tv in leftViews) {
-                val show = isEnabled && currentPosition == "left" && !shouldHide
-                tv.visibility = if (show) View.VISIBLE else View.GONE
-                if (show) {
-                    syncColorWithClock(tv)
-                }
+            val showLeft = isEnabled && currentPosition == "left" && !isDozingOrScreenOff
+            for (v in leftViews) {
+                v.visibility = if (showLeft) View.VISIBLE else View.GONE
             }
-            for (tv in rightViews) {
-                val show = isEnabled && currentPosition == "right" && !shouldHide
-                tv.visibility = if (show) View.VISIBLE else View.GONE
-                if (show) {
-                    syncColorWithClock(tv)
-                    tv.post { updateRightViewDynamicOffset(tv) }
+
+            val showRight = isEnabled && currentPosition == "right" && !isDozingOrScreenOff
+            for (v in rightViews) {
+                runCatching {
+                    callMethod(v, "setVisibilityByController", showRight)
+                }.onFailure {
+                    v.visibility = if (showRight) View.VISIBLE else View.GONE
                 }
             }
         }
     }
 
-    private fun updateFpsText(fpsText: String) {
-        if (isDozingOrScreenOff) return
-        val activeList = if (currentPosition == "left") leftViews else rightViews
-        for (tv in activeList) {
-            if (tv.parent == null) continue
-            (tv as? TextView)?.text = fpsText
-            if (isEnabled && !isDozingOrScreenOff) {
-                tv.visibility = View.VISIBLE
-                tv.alpha = 1.0f
-            }
-            applyStyleToView(tv)
-            syncColorWithClock(tv, null)
-            if (tv.tag == TAG_RIGHT) {
-                tv.post { updateRightViewDynamicOffset(tv) }
-            }
+    private fun updateFpsText(fps: String) {
+        lastFpsText = fps
+        for (v in leftViews) {
+            (v as? TextView)?.text = fps
+            syncColorWithClock(v)
+        }
+        for (v in rightViews) {
+            val number = getField(v, FIELD_NETWORK_SPEED_NUMBER_TEXT) as? TextView ?: (v as? TextView)
+            number?.text = fps
+            syncColorWithClock(v)
         }
     }
+
+    // --- Autonomous SurfaceFlinger Timestats Polling Worker ---
 
     private fun startSamplingWorker() {
         if (workerThread != null) return
-        val thread = HandlerThread("HyperFpsStatusBarWorker").apply { start() }
+        val thread = HandlerThread("HyperFpsStatusWorker").apply { start() }
         workerThread = thread
         workerHandler = object : Handler(thread.looper) {
-            private var lastFrames: Long = -1L
-            private var lastNanos: Long = SystemClock.elapsedRealtimeNanos()
+            private var lastSampleTime = 0L
+            private var lastTotalFrames = -1L
 
             override fun handleMessage(msg: Message) {
                 if (msg.what == MSG_WORKER_TICK) {
-                    val nextDelay = processTick()
+                    val nextDelay = sampleFpsAndReschedule()
                     removeMessages(MSG_WORKER_TICK)
                     sendEmptyMessageDelayed(MSG_WORKER_TICK, nextDelay)
                 }
             }
 
-            private fun processTick(): Long {
-                val sampleView = leftViews.firstOrNull() ?: rightViews.firstOrNull()
-                val context = sampleView?.context
-                val powerManager = context?.getSystemService(Context.POWER_SERVICE) as? PowerManager
-                val isScreenOn = powerManager?.isInteractive ?: true
+            private fun sampleFpsAndReschedule(): Long {
+                val now = SystemClock.elapsedRealtime()
 
-                if (!isScreenOn && !isDozingOrScreenOff) {
-                    isDozingOrScreenOff = true
-                    mainHandler.post { updateVisibilities() }
-                }
-
-                if (!isEnabled || !isScreenOn || isDozingOrScreenOff) {
+                if (!isEnabled || isDozingOrScreenOff) {
+                    lastTotalFrames = -1L
+                    lastSampleTime = now
                     return STATUSBAR_POLL_INTERVAL_MS
                 }
 
-                val nowMs = SystemClock.elapsedRealtime()
-                if (nowMs - lastOverlaySyncTime < 3500L) {
-                    // Floating overlay is running and actively broadcasting synchronized FPS every 2s.
-                    // Skip redundant dumpsys to preserve resources and maintain lockstep sync.
+                // If overlay service is active and pushed an update recently (< 3.0s ago), rely on it
+                if (now - lastOverlaySyncTime < 3000L) {
                     return STATUSBAR_POLL_INTERVAL_MS
                 }
-
-                ensureTimestatsEnabled()
 
                 try {
-                    val currentFrames = readTotalFrames()
-                    val now = SystemClock.elapsedRealtimeNanos()
-                    if (currentFrames != null && lastFrames >= 0) {
-                        val deltaFrames = currentFrames - lastFrames
-                        val deltaSecs = (now - lastNanos) / 1e9
-                        if (deltaSecs > 0 && deltaFrames >= 0) {
-                            val fps = deltaFrames / deltaSecs
-                            val fpsLabel = "%.0f".format(fps)
-                            mainHandler.post { updateFpsText(fpsLabel) }
+                    ensureTimestatsEnabled()
+                    val totalFrames = readTotalFrames()
+                    if (totalFrames != null && totalFrames > 0L) {
+                        if (lastTotalFrames > 0L && lastSampleTime > 0L) {
+                            val dtSec = (now - lastSampleTime) / 1000.0
+                            if (dtSec >= 0.8 && dtSec <= 5.0) {
+                                val dFrames = totalFrames - lastTotalFrames
+                                if (dFrames >= 0) {
+                                    val computedFps = (dFrames / dtSec).coerceIn(0.0, 360.0)
+                                    val fpsStr = computedFps.toInt().toString()
+                                    mainHandler.post { updateFpsText(fpsStr) }
+                                }
+                            }
                         }
-                    }
-                    if (currentFrames != null) {
-                        val wasFirst = lastFrames < 0
-                        lastFrames = currentFrames
-                        lastNanos = now
-                        if (wasFirst) {
-                            return 400L
-                        }
+                        lastTotalFrames = totalFrames
+                        lastSampleTime = now
                     } else {
-                        lastNanos = now
+                        lastTotalFrames = -1L
+                        lastSampleTime = now
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "StatusBarFpsHook worker error", e)
@@ -1160,7 +1082,7 @@ object StatusBarFpsHook {
 
     private fun hookConstructor(
         module: XposedModule,
-        constructor: java.lang.reflect.Constructor<*>,
+        constructor: Constructor<*>,
         callback: (chain: XposedInterface.Chain) -> Any?
     ) {
         runCatching {
