@@ -70,10 +70,6 @@ object StatusBarFpsHook {
     @Volatile private var cachedClockRef: WeakReference<TextView>? = null
     @Volatile private var receiverRegistered = false
     @Volatile private var isDozingOrScreenOff = false
-    private val wakeRunnable = Runnable {
-        isDozingOrScreenOff = false
-        updateVisibilities()
-    }
 
     @Volatile private var isEnabled = true
     @Volatile private var currentPosition = "right"
@@ -141,7 +137,10 @@ object StatusBarFpsHook {
         // 5. Start background sampling worker (fixed 2.0s interval, autonomous timestats)
         startSamplingWorker()
 
-        // 6. Setup Doze / AOD state listener
+        // 6. Setup System Icon Area visibility hooks (MiuiCollapsedStatusBarFragment show/hide)
+        setupSystemIconAreaVisibility(module, classLoader)
+
+        // 7. Setup Doze / AOD state listener
         setupDozeListener(module, classLoader)
     }
 
@@ -267,16 +266,10 @@ object StatusBarFpsHook {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
-                        mainHandler.removeCallbacks(wakeRunnable)
                         isDozingOrScreenOff = true
                         updateVisibilities()
                     }
-                    Intent.ACTION_SCREEN_ON -> {
-                        mainHandler.removeCallbacks(wakeRunnable)
-                        mainHandler.postDelayed(wakeRunnable, 400L)
-                    }
-                    Intent.ACTION_USER_PRESENT -> {
-                        mainHandler.removeCallbacks(wakeRunnable)
+                    Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                         if (isDozingOrScreenOff) {
                             isDozingOrScreenOff = false
                             updateVisibilities()
@@ -828,6 +821,40 @@ object StatusBarFpsHook {
         }
     }
 
+    private fun setupSystemIconAreaVisibility(module: XposedModule, classLoader: ClassLoader) {
+        val fragmentClasses = listOf(
+            "com.android.systemui.statusbar.phone.MiuiCollapsedStatusBarFragment",
+            "com.android.systemui.statusbar.phone.CollapsedStatusBarFragment"
+        )
+        for (fName in fragmentClasses) {
+            val fCls = findClass(fName, classLoader) ?: continue
+            for (m in fCls.declaredMethods.filter { it.name == "showSystemIconArea" && it.parameterTypes.size == 1 }) {
+                hookMethod(module, m) { chain ->
+                    val res = chain.proceed()
+                    mainHandler.post {
+                        if (isDozingOrScreenOff) {
+                            isDozingOrScreenOff = false
+                            updateVisibilities()
+                        }
+                    }
+                    res
+                }
+            }
+            for (m in fCls.declaredMethods.filter { it.name == "hideSystemIconArea" && it.parameterTypes.size == 1 }) {
+                hookMethod(module, m) { chain ->
+                    val res = chain.proceed()
+                    mainHandler.post {
+                        if (!isDozingOrScreenOff) {
+                            isDozingOrScreenOff = true
+                            updateVisibilities()
+                        }
+                    }
+                    res
+                }
+            }
+        }
+    }
+
     private fun setupDozeListener(module: XposedModule, classLoader: ClassLoader) {
         val sscCls = findClass("com.android.systemui.statusbar.StatusBarStateControllerImpl", classLoader) ?: return
         for (m in sscCls.declaredMethods.filter { it.name == "setIsDozing" }) {
@@ -837,7 +864,6 @@ object StatusBarFpsHook {
                 if (dozing) {
                     mainHandler.post {
                         if (!isDozingOrScreenOff) {
-                            mainHandler.removeCallbacks(wakeRunnable)
                             isDozingOrScreenOff = true
                             Log.i(TAG, "Dozing state changed (setIsDozing=true): hide")
                             updateVisibilities()
@@ -853,14 +879,12 @@ object StatusBarFpsHook {
                 val amount = (chain.args.getOrNull(0) as? Number)?.toFloat() ?: 0f
                 if (amount >= 0.99f && !isDozingOrScreenOff) {
                     mainHandler.post {
-                        mainHandler.removeCallbacks(wakeRunnable)
                         isDozingOrScreenOff = true
                         Log.i(TAG, "Dozing state changed (setDozeAmount=$amount): hide")
                         updateVisibilities()
                     }
                 } else if (amount <= 0.05f && isDozingOrScreenOff) {
                     mainHandler.post {
-                        mainHandler.removeCallbacks(wakeRunnable)
                         isDozingOrScreenOff = false
                         Log.i(TAG, "Dozing state changed (setDozeAmount=$amount): wake transition finished, show")
                         updateVisibilities()
@@ -919,10 +943,14 @@ object StatusBarFpsHook {
             } else {
                 tv.setTextColor(Color.WHITE)
             }
+            val clockAlpha = clock.alpha
+            if (java.lang.Math.abs(tv.alpha - clockAlpha) > 0.01f) {
+                tv.alpha = clockAlpha
+            }
         } else {
             tv.setTextColor(Color.WHITE)
+            tv.alpha = 1.0f
         }
-        tv.alpha = 1.0f
     }
 
     private fun findCachedClock(iconView: View): TextView? {
@@ -976,7 +1004,6 @@ object StatusBarFpsHook {
                 val show = isEnabled && currentPosition == "left" && !shouldHide
                 tv.visibility = if (show) View.VISIBLE else View.GONE
                 if (show) {
-                    tv.alpha = 1.0f
                     syncColorWithClock(tv)
                 }
             }
@@ -984,7 +1011,6 @@ object StatusBarFpsHook {
                 val show = isEnabled && currentPosition == "right" && !shouldHide
                 tv.visibility = if (show) View.VISIBLE else View.GONE
                 if (show) {
-                    tv.alpha = 1.0f
                     syncColorWithClock(tv)
                     tv.post { updateRightViewDynamicOffset(tv) }
                 }
