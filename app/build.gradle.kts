@@ -20,9 +20,9 @@ android {
             val keystoreFile = rootProject.file("hyperfps.jks")
             if (keystoreFile.exists()) {
                 storeFile = keystoreFile
-                storePassword = System.getenv("KEYSTORE_PASSWORD") ?: "hyperfps123"
+                storePassword = System.getenv("KEYSTORE_PASSWORD") ?: ""
                 keyAlias = System.getenv("KEY_ALIAS") ?: "hyperfps"
-                keyPassword = System.getenv("KEY_PASSWORD") ?: "hyperfps123"
+                keyPassword = System.getenv("KEY_PASSWORD") ?: ""
             } else {
                 initWith(getByName("debug"))
             }

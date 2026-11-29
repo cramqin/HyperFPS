@@ -27,9 +27,9 @@ jobs:
       - name: Build release APK
         run: gradle assembleRelease --no-daemon
         env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || 'hyperfps123' }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'hyperfps' }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'hyperfps123' }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
 
       - name: Prepare Release Artifact
         run: |
