@@ -75,6 +75,8 @@ class FpsService : Service() {
         private const val MODE_COLLAPSED = 0
         private const val MODE_HORIZONTAL = 1
         private const val MODE_VERTICAL = 2
+        const val KEY_OVERLAY_MAX_PER_ROW = "overlay_max_per_row"
+        const val DEFAULT_MAX_PER_ROW = 4
 
         @Volatile var running = false
         @Volatile var pollingIntervalMs = DEFAULT_INTERVAL_MS
@@ -94,14 +96,16 @@ class FpsService : Service() {
         )
 
         val METRIC_SPECS = listOf(
-            MetricSpec("bat_temp", "overlay_metric_bat_temp", true, "overlay_temp_color", "#FFFFFF", "--°C"),
-            MetricSpec("watts", "overlay_metric_watts", true, "overlay_watts_color", "#FFFFFF", "--W"),
-            MetricSpec("cpu_temp", "overlay_metric_cpu_temp", false, "overlay_cpu_temp_color", "#FFAB40", "CPU --°C"),
-            MetricSpec("gpu_temp", "overlay_metric_gpu_temp", false, "overlay_gpu_temp_color", "#FF5252", "GPU --°C"),
-            MetricSpec("cpu_usage", "overlay_metric_cpu_usage", false, "overlay_cpu_usage_color", "#40C4FF", "CPU --%"),
-            MetricSpec("gpu_usage", "overlay_metric_gpu_usage", false, "overlay_gpu_usage_color", "#B388FF", "GPU --%"),
-            MetricSpec("ram_used", "overlay_metric_ram_used", false, "overlay_ram_used_color", "#FFD740", "RAM --G"),
-            MetricSpec("ram_free", "overlay_metric_ram_free", false, "overlay_ram_free_color", "#69F0AE", "FREE --G")
+            MetricSpec("bat_temp", "overlay_metric_bat_temp", true, "overlay_temp_color", "#FFFFFF", "🔋🌡️ --°C"),
+            MetricSpec("watts", "overlay_metric_watts", true, "overlay_watts_color", "#FFFFFF", "⚡ --W"),
+            MetricSpec("cpu_temp", "overlay_metric_cpu_temp", false, "overlay_cpu_temp_color", "#FFAB40", "⚙️🌡️ --°C"),
+            MetricSpec("gpu_temp", "overlay_metric_gpu_temp", false, "overlay_gpu_temp_color", "#FF5252", "🎮🌡️ --°C"),
+            MetricSpec("cpu_usage", "overlay_metric_cpu_usage", false, "overlay_cpu_usage_color", "#40C4FF", "⚙️ --%"),
+            MetricSpec("gpu_usage", "overlay_metric_gpu_usage", false, "overlay_gpu_usage_color", "#B388FF", "🎮 --%"),
+            MetricSpec("ram_used", "overlay_metric_ram_used", false, "overlay_ram_used_color", "#FFD740", "💾 --G"),
+            MetricSpec("ram_free", "overlay_metric_ram_free", false, "overlay_ram_free_color", "#69F0AE", "🆓 --G"),
+            MetricSpec("swap_used", "overlay_metric_swap_used", false, "overlay_swap_used_color", "#80DEEA", "🔄 --G"),
+            MetricSpec("swap_free", "overlay_metric_swap_free", false, "overlay_swap_free_color", "#A5D6A7", "♻️ --G")
         )
 
         fun updateInterval(context: Context, newIntervalMs: Long = DEFAULT_INTERVAL_MS) {
@@ -128,6 +132,7 @@ class FpsService : Service() {
     @Volatile private var alive = false
     @Volatile private var expandMode = MODE_COLLAPSED
     @Volatile private var isPinned = false
+    @Volatile private var maxItemsPerRow = DEFAULT_MAX_PER_ROW
 
     // Cached CPU thermal zones discovered lazily
     private var cachedCpuThermalPaths: List<String>? = null
@@ -344,8 +349,8 @@ class FpsService : Service() {
                 }
             }
             separatorViews[spec.id]?.let { sep ->
-                sep.textSize = (fontSize * 0.85f).coerceAtLeast(8f)
-                sep.typeface = tf
+                sep.textSize = (fontSize * 0.8f).coerceAtLeast(8f)
+                sep.typeface = Typeface.SANS_SERIF
                 sep.setTextColor(0x88FFFFFF.toInt())
                 if (isTransparent) {
                     sep.setShadowLayer(5f, 1.5f, 1.5f, Color.BLACK)
@@ -362,17 +367,23 @@ class FpsService : Service() {
             else -> 0xCC121212.toInt()
         }
 
+        maxItemsPerRow = prefs.getInt(KEY_OVERLAY_MAX_PER_ROW, DEFAULT_MAX_PER_ROW)
+        val effectiveMax = if (maxItemsPerRow <= 0) Int.MAX_VALUE else maxItemsPerRow
+        val enabledCount = METRIC_SPECS.count { enabledMetrics[it.id] == true }
+        val isMultiRow = (expandMode == MODE_VERTICAL && enabledCount > 0) ||
+            (expandMode == MODE_HORIZONTAL && (1 + enabledCount) > effectiveMax)
+
         val cornerRadius = when (shape) {
-            "pill" -> if (expandMode == MODE_VERTICAL) 14f * dp else 999f * dp
+            "pill" -> if (isMultiRow) 14f * dp else 999f * dp
             "soft" -> 4f * dp
             "rect" -> 0f
             else -> 8f * dp
         }
 
         val (padH, padV) = when (paddingStyle) {
-            "compact" -> Pair(6f, 2f)
-            "relaxed" -> Pair(14f, 7f)
-            else -> Pair(9f, 4f)
+            "compact" -> Pair(4f, 2f)
+            "relaxed" -> Pair(11f, 6f)
+            else -> Pair(7f, 4f)
         }
 
         if (isTransparent) {
@@ -389,51 +400,161 @@ class FpsService : Service() {
         applyExpandLayout(dp)
     }
 
+    private class TightIconSpan(
+        private val advanceRatio: Float,
+        private val leftBias: Float,
+        private val extraTrailPx: Float = 0f
+    ) : android.text.style.ReplacementSpan() {
+        override fun getSize(
+            paint: android.graphics.Paint,
+            text: CharSequence,
+            start: Int,
+            end: Int,
+            fm: android.graphics.Paint.FontMetricsInt?
+        ): Int {
+            if (fm != null) {
+                val pfm = paint.fontMetricsInt
+                fm.ascent = pfm.ascent
+                fm.descent = pfm.descent
+                fm.top = pfm.top
+                fm.bottom = pfm.bottom
+            }
+            val rawW = paint.measureText(text, start, end)
+            return (rawW * advanceRatio + extraTrailPx).toInt().coerceAtLeast(1)
+        }
+
+        override fun draw(
+            canvas: android.graphics.Canvas,
+            text: CharSequence,
+            start: Int,
+            end: Int,
+            x: Float,
+            top: Int,
+            y: Int,
+            bottom: Int,
+            paint: android.graphics.Paint
+        ) {
+            val rawW = paint.measureText(text, start, end)
+            val tightW = rawW * advanceRatio
+            val drawX = x - (rawW - tightW) * leftBias
+            canvas.drawText(text, start, end, drawX, y.toFloat(), paint)
+        }
+    }
+
+    private fun formatTightIconText(raw: String): CharSequence {
+        val dp = resources.displayMetrics.density
+        val trailPx = 4f * dp
+        val pairedPrefixes = listOf(
+            "🔋" to "🌡️",
+            "⚙️" to "🌡️",
+            "🎮" to "🌡️"
+        )
+        for ((icon1, icon2) in pairedPrefixes) {
+            val prefix = "$icon1$icon2"
+            if (raw.startsWith(prefix)) {
+                val value = raw.substring(prefix.length).trimStart()
+                val s = android.text.SpannableString("$icon1$icon2$value")
+                s.setSpan(TightIconSpan(0.72f, 0.2f, 0f), 0, icon1.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                s.setSpan(
+                    TightIconSpan(0.60f, 0.55f, trailPx),
+                    icon1.length,
+                    icon1.length + icon2.length,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                return s
+            }
+        }
+        val singlePrefixes = listOf("🎞️", "⚡", "⚙️", "🎮", "💾", "🆓", "🔄", "♻️")
+        for (icon in singlePrefixes) {
+            if (raw.startsWith(icon)) {
+                val value = raw.substring(icon.length).trimStart()
+                val s = android.text.SpannableString("$icon$value")
+                s.setSpan(TightIconSpan(0.84f, 0.25f, trailPx), 0, icon.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                return s
+            }
+        }
+        return raw
+    }
+
+    private fun detachFromParent(v: View) {
+        (v.parent as? android.view.ViewGroup)?.removeView(v)
+    }
+
     private fun applyExpandLayout(dp: Float) {
         val root = rootView ?: return
-        val sepPadH = (3 * dp).toInt()
+        val tv = view ?: return
+        val sepPadH = (1f * dp).toInt().coerceAtLeast(1)
         val vertGap = (1.5f * dp).toInt().coerceAtLeast(1)
+
+        // Detach all managed views before rebuilding rows
+        detachFromParent(tv)
+        for (spec in METRIC_SPECS) {
+            separatorViews[spec.id]?.let { detachFromParent(it) }
+            metricViews[spec.id]?.let { detachFromParent(it) }
+        }
+        root.removeAllViews()
 
         when (expandMode) {
             MODE_COLLAPSED -> {
                 root.orientation = LinearLayout.HORIZONTAL
                 root.gravity = Gravity.CENTER_VERTICAL
-                for (spec in METRIC_SPECS) {
-                    separatorViews[spec.id]?.visibility = View.GONE
-                    metricViews[spec.id]?.visibility = View.GONE
-                }
+                tv.setPadding(0, 0, 0, 0)
+                root.addView(tv)
             }
             MODE_HORIZONTAL -> {
-                root.orientation = LinearLayout.HORIZONTAL
-                root.gravity = Gravity.CENTER_VERTICAL
+                root.orientation = LinearLayout.VERTICAL
+                root.gravity = Gravity.START
+
+                val activeItems = ArrayList<Pair<String?, TextView>>()
+                activeItems.add(null to tv)
                 for (spec in METRIC_SPECS) {
-                    val enabled = enabledMetrics[spec.id] == true
-                    val sep = separatorViews[spec.id]
-                    val mv = metricViews[spec.id]
-                    if (enabled) {
-                        sep?.setPadding(sepPadH, 0, sepPadH, 0)
-                        sep?.visibility = View.VISIBLE
-                        mv?.setPadding(0, 0, 0, 0)
-                        mv?.visibility = View.VISIBLE
-                    } else {
-                        sep?.visibility = View.GONE
-                        mv?.visibility = View.GONE
+                    if (enabledMetrics[spec.id] == true) {
+                        metricViews[spec.id]?.let { activeItems.add(spec.id to it) }
                     }
+                }
+
+                // Pack into horizontal rows capped at user-selected maxItemsPerRow (0 = unlimited)
+                val effectiveMax = if (maxItemsPerRow <= 0) activeItems.size.coerceAtLeast(1) else maxItemsPerRow
+                var idx = 0
+                var rowIdx = 0
+                while (idx < activeItems.size) {
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        if (rowIdx > 0) setPadding(0, vertGap, 0, 0)
+                    }
+                    val end = minOf(idx + effectiveMax, activeItems.size)
+                    for (j in idx until end) {
+                        val (specId, itemView) = activeItems[j]
+                        if (j > idx && specId != null) {
+                            separatorViews[specId]?.let { sep ->
+                                sep.setPadding(sepPadH, 0, sepPadH, 0)
+                                sep.visibility = View.VISIBLE
+                                row.addView(sep)
+                            }
+                        }
+                        itemView.setPadding(0, 0, 0, 0)
+                        itemView.visibility = View.VISIBLE
+                        row.addView(itemView)
+                    }
+                    root.addView(row)
+                    idx = end
+                    rowIdx++
                 }
             }
             MODE_VERTICAL -> {
                 root.orientation = LinearLayout.VERTICAL
                 root.gravity = Gravity.START
+                tv.setPadding(0, 0, 0, 0)
+                root.addView(tv)
                 for (spec in METRIC_SPECS) {
-                    val enabled = enabledMetrics[spec.id] == true
-                    // No • separator when expanded downwards
-                    separatorViews[spec.id]?.visibility = View.GONE
-                    val mv = metricViews[spec.id]
-                    if (enabled) {
-                        mv?.setPadding(0, vertGap, 0, 0)
-                        mv?.visibility = View.VISIBLE
-                    } else {
-                        mv?.visibility = View.GONE
+                    if (enabledMetrics[spec.id] == true) {
+                        // No • separator when expanded downwards
+                        metricViews[spec.id]?.let { mv ->
+                            mv.setPadding(0, vertGap, 0, 0)
+                            mv.visibility = View.VISIBLE
+                            root.addView(mv)
+                        }
                     }
                 }
             }
@@ -474,8 +595,8 @@ class FpsService : Service() {
         val watts = (voltV * currMa) / 1000.0
 
         return Pair(
-            String.format(Locale.US, "%.1f°C", tempC),
-            String.format(Locale.US, "%.2fW", watts)
+            String.format(Locale.US, "🔋🌡️ %.1f°C", tempC),
+            String.format(Locale.US, "⚡ %.2fW", watts)
         )
     }
 
@@ -513,13 +634,15 @@ class FpsService : Service() {
         val needGpuUsage = enabledMetrics["gpu_usage"] == true
         val needRamUsed = enabledMetrics["ram_used"] == true
         val needRamFree = enabledMetrics["ram_free"] == true
+        val needSwapUsed = enabledMetrics["swap_used"] == true
+        val needSwapFree = enabledMetrics["swap_free"] == true
 
         // 1. Battery Temp & Watts
         if (needBatTemp || needWatts) {
             val batLines = sh("cat $BATTERY_UEVENT_PATH 2>/dev/null")
             val metrics = parseBatteryMetrics(batLines)
-            if (needBatTemp) result["bat_temp"] = metrics?.first ?: "--°C"
-            if (needWatts) result["watts"] = metrics?.second ?: "--W"
+            if (needBatTemp) result["bat_temp"] = metrics?.first ?: "🔋🌡️ --°C"
+            if (needWatts) result["watts"] = metrics?.second ?: "⚡ --W"
         }
 
         // 2. CPU Temp
@@ -535,7 +658,7 @@ class FpsService : Service() {
                     if (c in 10f..120f && c > maxTemp) maxTemp = c
                 }
             }
-            result["cpu_temp"] = if (maxTemp > 0f) String.format(Locale.US, "CPU %.0f°C", maxTemp) else "CPU --°C"
+            result["cpu_temp"] = if (maxTemp > 0f) String.format(Locale.US, "⚙️🌡️ %.0f°C", maxTemp) else "⚙️🌡️ --°C"
         }
 
         // 3. GPU Temp
@@ -555,7 +678,7 @@ class FpsService : Service() {
                     }
                 }
             }
-            result["gpu_temp"] = if (gpuC > 0f) String.format(Locale.US, "GPU %.0f°C", gpuC) else "GPU --°C"
+            result["gpu_temp"] = if (gpuC > 0f) String.format(Locale.US, "🎮🌡️ %.0f°C", gpuC) else "🎮🌡️ --°C"
         }
 
         // 4. CPU Usage % & Peak Freq
@@ -590,11 +713,11 @@ class FpsService : Service() {
                 if (khz > maxKHz) maxKHz = khz
             }
             val freqStr = when {
-                maxKHz >= 1_000_000L -> String.format(Locale.US, "%.1fGHz", maxKHz / 1_000_000.0)
-                maxKHz > 0L -> "${maxKHz / 1000L}MHz"
+                maxKHz >= 1_000_000L -> String.format(Locale.US, "%.1fG", maxKHz / 1_000_000.0)
+                maxKHz > 0L -> "${maxKHz / 1000L}M"
                 else -> ""
             }
-            result["cpu_usage"] = if (freqStr.isNotEmpty()) "CPU $pctStr $freqStr" else "CPU $pctStr"
+            result["cpu_usage"] = if (freqStr.isNotEmpty()) "⚙️ $pctStr $freqStr" else "⚙️ $pctStr"
         } else {
             prevCpuTotal = -1L
             prevCpuIdle = -1L
@@ -607,34 +730,53 @@ class FpsService : Service() {
             val clkMhz = sh("cat /sys/class/kgsl/kgsl-3d0/clock_mhz 2>/dev/null").firstOrNull()?.trim()?.toIntOrNull()
             val pctStr = if (busyNum != null) "${busyNum.coerceIn(0, 100)}%" else "--%"
             val freqStr = when {
-                clkMhz != null && clkMhz >= 1000 -> String.format(Locale.US, "%.2fGHz", clkMhz / 1000.0)
-                clkMhz != null && clkMhz > 0 -> "${clkMhz}MHz"
+                clkMhz != null && clkMhz >= 1000 -> String.format(Locale.US, "%.1fG", clkMhz / 1000.0)
+                clkMhz != null && clkMhz > 0 -> "${clkMhz}M"
                 else -> ""
             }
-            result["gpu_usage"] = if (freqStr.isNotEmpty()) "GPU $pctStr $freqStr" else "GPU $pctStr"
+            result["gpu_usage"] = if (freqStr.isNotEmpty()) "🎮 $pctStr $freqStr" else "🎮 $pctStr"
         }
 
-        // 6. RAM Used & RAM Left
-        if (needRamUsed || needRamFree) {
-            val memLines = sh("grep -E '^(MemTotal|MemAvailable):' /proc/meminfo 2>/dev/null")
+        // 6. RAM Used/Left & Virtual RAM (Swap) Used/Left
+        if (needRamUsed || needRamFree || needSwapUsed || needSwapFree) {
+            val memLines = sh("grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo 2>/dev/null")
             var totalKb = 0L
             var availKb = 0L
+            var swapTotalKb = 0L
+            var swapFreeKb = 0L
             for (line in memLines) {
                 val parts = line.trim().split(Regex("\\s+"))
                 if (parts.size >= 2) {
                     val kb = parts[1].toLongOrNull() ?: 0L
-                    if (parts[0].startsWith("MemTotal")) totalKb = kb
-                    else if (parts[0].startsWith("MemAvailable")) availKb = kb
+                    when {
+                        parts[0].startsWith("MemTotal") -> totalKb = kb
+                        parts[0].startsWith("MemAvailable") -> availKb = kb
+                        parts[0].startsWith("SwapTotal") -> swapTotalKb = kb
+                        parts[0].startsWith("SwapFree") -> swapFreeKb = kb
+                    }
                 }
             }
-            if (totalKb > 0L) {
-                val usedGb = (totalKb - availKb).coerceAtLeast(0L) / 1_048_576.0
-                val freeGb = availKb.coerceAtLeast(0L) / 1_048_576.0
-                if (needRamUsed) result["ram_used"] = String.format(Locale.US, "RAM %.1fG", usedGb)
-                if (needRamFree) result["ram_free"] = String.format(Locale.US, "FREE %.1fG", freeGb)
-            } else {
-                if (needRamUsed) result["ram_used"] = "RAM --G"
-                if (needRamFree) result["ram_free"] = "FREE --G"
+            if (needRamUsed || needRamFree) {
+                if (totalKb > 0L) {
+                    val usedGb = (totalKb - availKb).coerceAtLeast(0L) / 1_048_576.0
+                    val freeGb = availKb.coerceAtLeast(0L) / 1_048_576.0
+                    if (needRamUsed) result["ram_used"] = String.format(Locale.US, "💾 %.1fG", usedGb)
+                    if (needRamFree) result["ram_free"] = String.format(Locale.US, "🆓 %.1fG", freeGb)
+                } else {
+                    if (needRamUsed) result["ram_used"] = "💾 --G"
+                    if (needRamFree) result["ram_free"] = "🆓 --G"
+                }
+            }
+            if (needSwapUsed || needSwapFree) {
+                if (swapTotalKb > 0L) {
+                    val swapUsedGb = (swapTotalKb - swapFreeKb).coerceAtLeast(0L) / 1_048_576.0
+                    val swapFreeGb = swapFreeKb.coerceAtLeast(0L) / 1_048_576.0
+                    if (needSwapUsed) result["swap_used"] = String.format(Locale.US, "🔄 %.1fG", swapUsedGb)
+                    if (needSwapFree) result["swap_free"] = String.format(Locale.US, "♻️ %.1fG", swapFreeGb)
+                } else {
+                    if (needSwapUsed) result["swap_used"] = "🔄 --G"
+                    if (needSwapFree) result["swap_free"] = "♻️ --G"
+                }
             }
         }
 
@@ -736,7 +878,7 @@ class FpsService : Service() {
         }
 
         val tv = TextView(this).apply {
-            text = "-- fps"
+            text = formatTightIconText("🎞️ --")
             includeFontPadding = false
             isSingleLine = true
         }
@@ -755,7 +897,7 @@ class FpsService : Service() {
             separatorViews[spec.id] = sep
 
             val mv = TextView(this).apply {
-                text = spec.placeholder
+                text = formatTightIconText(spec.placeholder)
                 includeFontPadding = false
                 isSingleLine = true
                 visibility = View.GONE
@@ -976,21 +1118,23 @@ class FpsService : Service() {
                     val fpsInt = fpsVal?.let { Math.round(it).toInt() }
                     val fpsStr = fpsInt?.toString() ?: "0"
                     val label = if (currentFrames == null) "no root" else "$fpsStr fps"
+                    val overlayLabel = if (currentFrames == null) "no root" else "🎞️ $fpsStr"
 
                     // Avoid redundant layout/draw invalidations if text is unchanged
-                    if (label != lastOverlayLabel) {
-                        lastOverlayLabel = label
-                        view?.post { view?.text = label }
+                    if (overlayLabel != lastOverlayLabel) {
+                        lastOverlayLabel = overlayLabel
+                        val formattedOverlay = formatTightIconText(overlayLabel)
+                        view?.post { view?.text = formattedOverlay }
                     }
 
                     // Only sample enabled expanded metrics when expanded (0 I/O when collapsed)
                     if (expandMode != MODE_COLLAPSED) {
                         val sampled = sampleExpandedMetrics(::sh)
-                        val changed = HashMap<String, String>()
+                        val changed = HashMap<String, CharSequence>()
                         for ((id, text) in sampled) {
                             if (lastMetricTexts[id] != text) {
                                 lastMetricTexts[id] = text
-                                changed[id] = text
+                                changed[id] = formatTightIconText(text)
                             }
                         }
                         if (changed.isNotEmpty()) {

@@ -118,6 +118,7 @@ class MainActivity : Activity() {
     private var overlayBgStyle = "semi_dark"
     private var overlayShape = "rounded"
     private var overlayPadding = "normal"
+    private var overlayMaxPerRow = FpsService.DEFAULT_MAX_PER_ROW
 
     private lateinit var overlayPreviewView: TextView
     private lateinit var overlayFontSizeValView: TextView
@@ -126,6 +127,7 @@ class MainActivity : Activity() {
     private val overlayBgButtons = mutableMapOf<String, TextView>()
     private val overlayShapeButtons = mutableMapOf<String, TextView>()
     private val overlayPaddingButtons = mutableMapOf<String, TextView>()
+    private val overlayMaxPerRowButtons = mutableMapOf<String, TextView>()
 
     private fun dp(v: Float): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -199,6 +201,7 @@ class MainActivity : Activity() {
         overlayBgStyle = prefs.getString(KEY_OVERLAY_BG_STYLE, "semi_dark") ?: "semi_dark"
         overlayShape = prefs.getString(KEY_OVERLAY_SHAPE, "rounded") ?: "rounded"
         overlayPadding = prefs.getString(KEY_OVERLAY_PADDING, "normal") ?: "normal"
+        overlayMaxPerRow = prefs.getInt(FpsService.KEY_OVERLAY_MAX_PER_ROW, FpsService.DEFAULT_MAX_PER_ROW)
 
         val windowLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1516,6 +1519,7 @@ class MainActivity : Activity() {
                 overlayBgStyle = "semi_dark"
                 overlayShape = "rounded"
                 overlayPadding = "normal"
+                overlayMaxPerRow = FpsService.DEFAULT_MAX_PER_ROW
                 saveOverlayPrefs()
             }
         }
@@ -1733,7 +1737,9 @@ class MainActivity : Activity() {
             "cpu_usage" to "CPU Usage & Hz",
             "gpu_usage" to "GPU Usage & Hz",
             "ram_used" to "RAM Used",
-            "ram_free" to "RAM Left"
+            "ram_free" to "RAM Left",
+            "swap_used" to "Virtual RAM Used",
+            "swap_free" to "Virtual RAM Left"
         )
         metricToggleBtns.clear()
         metricColorSwatches.clear()
@@ -1809,6 +1815,43 @@ class MainActivity : Activity() {
 
             customBox.addView(row)
         }
+
+        // 3c. Max Items Per Row (Horizontal Expand Mode)
+        customBox.addView(buildSubHeader("MAX ITEMS PER ROW (HORIZONTAL)"))
+        val maxPerRowContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.bottomMargin = dp(8f)
+            layoutParams = lp
+        }
+        listOf(
+            "2" to "2",
+            "3" to "3",
+            "4" to "4",
+            "5" to "5",
+            "6" to "6",
+            "0" to "All"
+        ).forEach { (key, label) ->
+            val btn = TextView(this).apply {
+                text = label
+                textSize = 11f
+                gravity = Gravity.CENTER
+                setPadding(dp(3f), dp(8f), dp(3f), dp(8f))
+                val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                lp.marginEnd = dp(3f)
+                layoutParams = lp
+                setOnClickListener {
+                    overlayMaxPerRow = key.toIntOrNull() ?: FpsService.DEFAULT_MAX_PER_ROW
+                    saveOverlayPrefs()
+                }
+            }
+            overlayMaxPerRowButtons[key] = btn
+            maxPerRowContainer.addView(btn)
+        }
+        customBox.addView(maxPerRowContainer)
 
         // 4. Background Style
         customBox.addView(buildSubHeader("BACKGROUND STYLE"))
@@ -2038,6 +2081,7 @@ class MainActivity : Activity() {
         highlightGroup(overlayBgButtons, overlayBgStyle)
         highlightGroup(overlayShapeButtons, overlayShape)
         highlightGroup(overlayPaddingButtons, overlayPadding)
+        highlightGroup(overlayMaxPerRowButtons, overlayMaxPerRow.toString())
     }
 
     private fun promptCustomOverlayFont() {
@@ -2088,6 +2132,7 @@ class MainActivity : Activity() {
             putString(KEY_OVERLAY_BG_STYLE, overlayBgStyle)
             putString(KEY_OVERLAY_SHAPE, overlayShape)
             putString(KEY_OVERLAY_PADDING, overlayPadding)
+            putInt(FpsService.KEY_OVERLAY_MAX_PER_ROW, overlayMaxPerRow)
         }
         for (spec in FpsService.METRIC_SPECS) {
             val isOn = overlayMetricEnabled[spec.id] ?: spec.defaultEnabled
