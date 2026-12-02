@@ -2033,11 +2033,31 @@ class MainActivity : Activity() {
         return card
     }
 
+    @Volatile private var lastStatusBarFpsTime = 0L
+
     private val pongReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == ACTION_PONG) {
-                isLsposedActive = true
-                runOnUiThread { refreshCapabilityUi() }
+            when (intent?.action) {
+                ACTION_PONG -> {
+                    isLsposedActive = true
+                    runOnUiThread { refreshCapabilityUi() }
+                    if (!FpsService.running) {
+                        val fpsVal = intent.getStringExtra("fps")?.toDoubleOrNull()
+                        if (fpsVal != null) {
+                            lastStatusBarFpsTime = SystemClock.elapsedRealtime()
+                            runOnUiThread { updateFpsDisplay(fpsVal, "${Math.round(fpsVal).toInt()} fps") }
+                        }
+                    }
+                }
+                FpsService.ACTION_STATUSBAR_ACK -> {
+                    if (!FpsService.running) {
+                        val fpsVal = intent.getStringExtra("fps")?.toDoubleOrNull()
+                        if (fpsVal != null) {
+                            lastStatusBarFpsTime = SystemClock.elapsedRealtime()
+                            runOnUiThread { updateFpsDisplay(fpsVal, "${Math.round(fpsVal).toInt()} fps") }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2045,7 +2065,10 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (!pongReceiverRegistered) {
-            val filter = IntentFilter(ACTION_PONG)
+            val filter = IntentFilter().apply {
+                addAction(ACTION_PONG)
+                addAction(FpsService.ACTION_STATUSBAR_ACK)
+            }
             if (Build.VERSION.SDK_INT >= 33) {
                 registerReceiver(pongReceiver, filter, Context.RECEIVER_EXPORTED)
             } else {
@@ -2056,6 +2079,13 @@ class MainActivity : Activity() {
         isLsposedActive = false
         sendBroadcast(Intent(ACTION_PING).setPackage("com.android.systemui"))
 
+        FpsState.listener = { fps, label ->
+            runOnUiThread { updateFpsDisplay(fps, label) }
+        }
+        if (FpsService.running && FpsState.currentFps != null) {
+            updateFpsDisplay(FpsState.currentFps, FpsState.currentLabel)
+        }
+
         refreshUi()
         refreshCapabilityUi()
         syncConfigFile()
@@ -2064,6 +2094,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        FpsState.listener = null
         stopInAppFpsPoller()
         if (pongReceiverRegistered) {
             runCatching { unregisterReceiver(pongReceiver) }
@@ -2073,6 +2104,7 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
+        FpsState.listener = null
         stopInAppFpsPoller()
         super.onStop()
     }
@@ -2086,6 +2118,7 @@ class MainActivity : Activity() {
             var r: BufferedReader? = null
             var lastTime = SystemClock.elapsedRealtimeNanos()
             var lastFrames = -1L
+            var timestatsEnabled = false
 
             fun sh(cmd: String): List<String> {
                 val out = ArrayList<String>()
@@ -2121,15 +2154,39 @@ class MainActivity : Activity() {
                 hasRoot = true
                 rootChecked = true
                 runOnUiThread { refreshCapabilityUi() }
-                sh("dumpsys SurfaceFlinger --timestats -enable >/dev/null 2>&1")
-
-                // Take immediate baseline sample so first update arrives after 1 interval
-                lastFrames = readFrames() ?: -1L
-                lastTime = SystemClock.elapsedRealtimeNanos()
 
                 while (inAppPollingActive) {
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val statusBarFeeding = isStatusBarEnabled &&
+                        isLsposedActive && (nowMs - lastStatusBarFpsTime < 4500L)
+
+                    // Single-producer battery optimization:
+                    // If Overlay (FpsService) or Status Bar is already polling and syncing us, do NOT poll SurfaceFlinger here.
+                    if (FpsService.running || statusBarFeeding) {
+                        lastFrames = -1L
+                        Thread.sleep(1000)
+                        continue
+                    }
+
+                    if (!timestatsEnabled) {
+                        sh("dumpsys SurfaceFlinger --timestats -enable >/dev/null 2>&1")
+                        timestatsEnabled = true
+                    }
+
+                    if (lastFrames < 0L) {
+                        lastFrames = readFrames() ?: -1L
+                        lastTime = SystemClock.elapsedRealtimeNanos()
+                    }
+
                     Thread.sleep(1200)
                     if (!inAppPollingActive) break
+
+                    // Re-check after sleep in case Overlay or Status Bar took over
+                    val afterMs = SystemClock.elapsedRealtime()
+                    if (FpsService.running || (isStatusBarEnabled && isLsposedActive && (afterMs - lastStatusBarFpsTime < 4500L))) {
+                        lastFrames = -1L
+                        continue
+                    }
 
                     val currentFrames = readFrames()
                     val now = SystemClock.elapsedRealtimeNanos()
@@ -2139,7 +2196,7 @@ class MainActivity : Activity() {
                         if (dt > 0 && df >= 0) {
                             val fpsVal = df / dt
                             runOnUiThread {
-                                updateFpsDisplay(fpsVal, "%.0f fps".format(fpsVal))
+                                updateFpsDisplay(fpsVal, "${Math.round(fpsVal).toInt()} fps")
                             }
                         }
                     }
@@ -2201,7 +2258,7 @@ class MainActivity : Activity() {
     @SuppressLint("SetTextI18n")
     private fun updateFpsDisplay(fps: Double?, label: String) {
         if (fps != null) {
-            fpsNumberView.text = "%.0f".format(fps)
+            fpsNumberView.text = Math.round(fps).toInt().toString()
             fpsNumberView.setTextColor(Color.parseColor("#00E676"))
             fpsUnitView.setTextColor(Color.parseColor("#00E676"))
             fpsStatusPill.text = if (FpsService.running) "🟢 Overlay Active • SurfaceFlinger" else "🟢 Live • SurfaceFlinger"

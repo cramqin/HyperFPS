@@ -81,6 +81,7 @@ object StatusBarFpsHook {
     private val rightViews = CopyOnWriteArrayList<View>()
     private val clockCache = Collections.synchronizedMap(WeakHashMap<View, WeakReference<TextView>>())
     @Volatile private var cachedClockRef: WeakReference<TextView>? = null
+    @Volatile private var appContextRef: WeakReference<Context>? = null
     @Volatile private var receiverRegistered = false
     @Volatile private var isDozingOrScreenOff = false
     @Volatile private var isSystemIconAreaHidden = false
@@ -256,8 +257,9 @@ object StatusBarFpsHook {
     }
 
     private fun registerReceiverWithContext(context: Context) {
-        if (receiverRegistered) return
         val appContext = runCatching { context.applicationContext }.getOrNull() ?: context
+        appContextRef = WeakReference(appContext)
+        if (receiverRegistered) return
         val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
         if (pm != null && !pm.isInteractive) {
             isDozingOrScreenOff = true
@@ -295,6 +297,9 @@ object StatusBarFpsHook {
                     ACTION_PING -> {
                         val pongIntent = Intent(ACTION_PONG).apply {
                             setPackage("com.cramqin.hyperfps")
+                            if (isEnabled && lastFpsText != "--") {
+                                putExtra("fps", lastFpsText)
+                            }
                         }
                         runCatching { ctx?.sendBroadcast(pongIntent) }
                     }
@@ -1062,8 +1067,15 @@ object StatusBarFpsHook {
                                 val dFrames = totalFrames - lastTotalFrames
                                 if (dFrames >= 0) {
                                     val computedFps = (dFrames / dtSec).coerceIn(0.0, 360.0)
-                                    val fpsStr = computedFps.toInt().toString()
+                                    val fpsStr = Math.round(computedFps).toInt().toString()
                                     mainHandler.post { updateFpsText(fpsStr) }
+                                    appContextRef?.get()?.let { ctx ->
+                                        val syncIntent = Intent(ACTION_STATUSBAR_ACK).apply {
+                                            setPackage("com.cramqin.hyperfps")
+                                            putExtra("fps", fpsStr)
+                                        }
+                                        runCatching { ctx.sendBroadcast(syncIntent) }
+                                    }
                                 }
                             }
                         }
