@@ -980,9 +980,13 @@ object StatusBarFpsHook {
             } else {
                 number.setTextColor(Color.WHITE)
             }
-            val clockAlpha = clock.alpha
-            if (java.lang.Math.abs(view.alpha - clockAlpha) > 0.01f) {
-                view.alpha = clockAlpha
+            // Only mirror clock.alpha for left-side views; right-side views are managed natively by IconManager
+            // so left-side clock fades during heads-up notifications / HyperIsland won't blink right-side FPS.
+            if (view.tag == TAG_LEFT && clock.visibility == View.VISIBLE) {
+                val clockAlpha = clock.alpha
+                if (java.lang.Math.abs(view.alpha - clockAlpha) > 0.01f) {
+                    view.alpha = clockAlpha
+                }
             }
         } else {
             number.setTextColor(Color.WHITE)

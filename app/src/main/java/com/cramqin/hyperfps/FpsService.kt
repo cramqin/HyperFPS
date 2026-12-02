@@ -99,7 +99,8 @@ class FpsService : Service() {
     private lateinit var wm: WindowManager
     private var rootView: LinearLayout? = null
     private var view: TextView? = null
-    private var detailsView: TextView? = null
+    private var tempView: TextView? = null
+    private var wattsView: TextView? = null
     private var expandBtn: TextView? = null
     private var pinBtn: TextView? = null
     private var closeBtn: TextView? = null
@@ -248,7 +249,8 @@ class FpsService : Service() {
     private fun applyOverlayAppearance() {
         val root = rootView ?: return
         val tv = view ?: return
-        val details = detailsView
+        val tView = tempView
+        val wView = wattsView
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val dm = resources.displayMetrics
         val dp = dm.density
@@ -281,13 +283,20 @@ class FpsService : Service() {
         val textColor = runCatching { Color.parseColor(colorHex) }.getOrDefault(Color.parseColor("#00E676"))
         tv.setTextColor(textColor)
 
-        val detailsColorHex = prefs.getString("overlay_details_color", "#FFFFFF") ?: "#FFFFFF"
-        val detailsColor = runCatching { Color.parseColor(detailsColorHex) }.getOrDefault(Color.WHITE)
-        details?.let { d ->
-            // Inherit font size & typeface (family + bold) from FPS; only color is independently controlled
-            d.textSize = fontSize
-            d.typeface = tf
-            d.setTextColor(detailsColor)
+        val tempColorHex = prefs.getString("overlay_temp_color", "#FFFFFF") ?: "#FFFFFF"
+        val tempColor = runCatching { Color.parseColor(tempColorHex) }.getOrDefault(Color.WHITE)
+        tView?.let { v ->
+            v.textSize = fontSize
+            v.typeface = tf
+            v.setTextColor(tempColor)
+        }
+
+        val wattsColorHex = prefs.getString("overlay_watts_color", "#FFFFFF") ?: "#FFFFFF"
+        val wattsColor = runCatching { Color.parseColor(wattsColorHex) }.getOrDefault(Color.WHITE)
+        wView?.let { v ->
+            v.textSize = fontSize
+            v.typeface = tf
+            v.setTextColor(wattsColor)
         }
 
         val btnSize = (fontSize * 0.88f).coerceIn(10f, 15f)
@@ -318,13 +327,15 @@ class FpsService : Service() {
         if (bgStyle == "transparent") {
             root.background = null
             tv.setShadowLayer(6f, 2f, 2f, Color.BLACK)
-            details?.setShadowLayer(6f, 2f, 2f, Color.BLACK)
+            tView?.setShadowLayer(6f, 2f, 2f, Color.BLACK)
+            wView?.setShadowLayer(6f, 2f, 2f, Color.BLACK)
             expandBtn?.setShadowLayer(5f, 1.5f, 1.5f, Color.BLACK)
             pinBtn?.setShadowLayer(5f, 1.5f, 1.5f, Color.BLACK)
             closeBtn?.setShadowLayer(5f, 1.5f, 1.5f, Color.BLACK)
         } else {
             tv.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
-            details?.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+            tView?.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+            wView?.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
             expandBtn?.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
             pinBtn?.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
             closeBtn?.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
@@ -348,10 +359,12 @@ class FpsService : Service() {
         closeBtn?.text = "✕"
         closeBtn?.setTextColor(0xB3FFFFFF.toInt())
 
-        detailsView?.visibility = if (isExpanded) View.VISIBLE else View.GONE
+        val metricsVis = if (isExpanded) View.VISIBLE else View.GONE
+        tempView?.visibility = metricsVis
+        wattsView?.visibility = metricsVis
     }
 
-    private fun readBatteryMetrics(suLines: List<String>? = null): String? {
+    private fun readBatteryMetrics(suLines: List<String>? = null): Pair<String, String>? {
         val props = Properties()
         var loaded = false
         if (!suLines.isNullOrEmpty()) {
@@ -382,7 +395,9 @@ class FpsService : Service() {
         val voltV = voltRaw / 1_000_000.0
         val watts = (voltV * currMa) / 1000.0
 
-        return String.format(Locale.US, "%.1f°C • %.2fW", tempC, watts)
+        val tempStr = String.format(Locale.US, "%.1f°C", tempC)
+        val wattsStr = String.format(Locale.US, "%.2fW", watts)
+        return Pair(tempStr, wattsStr)
     }
 
     override fun onDestroy() {
@@ -408,7 +423,8 @@ class FpsService : Service() {
         rootView?.let { runCatching { wm.removeView(it) } }
         rootView = null
         view = null
-        detailsView = null
+        tempView = null
+        wattsView = null
         expandBtn = null
         pinBtn = null
         closeBtn = null
@@ -486,14 +502,24 @@ class FpsService : Service() {
         }
         root.addView(tv)
 
-        val details = TextView(this).apply {
-            text = readBatteryMetrics() ?: "--°C • --W"
+        val initialMetrics = readBatteryMetrics()
+        val tView = TextView(this).apply {
+            text = initialMetrics?.first ?: "--°C"
             includeFontPadding = false
             isSingleLine = true
             setPadding((6 * dp).toInt(), 0, 0, 0)
             visibility = if (isExpanded) View.VISIBLE else View.GONE
         }
-        root.addView(details)
+        root.addView(tView)
+
+        val wView = TextView(this).apply {
+            text = initialMetrics?.second ?: "--W"
+            includeFontPadding = false
+            isSingleLine = true
+            setPadding((6 * dp).toInt(), 0, 0, 0)
+            visibility = if (isExpanded) View.VISIBLE else View.GONE
+        }
+        root.addView(wView)
 
         val btnPadH = (4 * dp).toInt()
         val btnPadV = (1 * dp).toInt()
@@ -510,7 +536,8 @@ class FpsService : Service() {
                 if (isExpanded) {
                     val immediate = readBatteryMetrics()
                     if (immediate != null) {
-                        detailsView?.text = immediate
+                        tempView?.text = immediate.first
+                        wattsView?.text = immediate.second
                     }
                 }
                 root.post { adjustPositionRunnable.run() }
@@ -544,7 +571,8 @@ class FpsService : Service() {
 
         rootView = root
         view = tv
-        detailsView = details
+        tempView = tView
+        wattsView = wView
         expandBtn = expBtn
         pinBtn = pBtn
         closeBtn = cBtn
@@ -726,10 +754,14 @@ class FpsService : Service() {
                     // Only sample battery temp & watts when expanded (saves I/O when collapsed)
                     if (isExpanded) {
                         val batLines = sh("cat $BATTERY_UEVENT_PATH 2>/dev/null")
-                        val batLabel = readBatteryMetrics(batLines) ?: "--°C • --W"
-                        if (batLabel != lastBatteryLabel) {
-                            lastBatteryLabel = batLabel
-                            detailsView?.post { detailsView?.text = batLabel }
+                        val metrics = readBatteryMetrics(batLines)
+                        val tempStr = metrics?.first ?: "--°C"
+                        val wattsStr = metrics?.second ?: "--W"
+                        val combined = "$tempStr|$wattsStr"
+                        if (combined != lastBatteryLabel) {
+                            lastBatteryLabel = combined
+                            tempView?.post { tempView?.text = tempStr }
+                            wattsView?.post { wattsView?.text = wattsStr }
                         }
                     }
 
