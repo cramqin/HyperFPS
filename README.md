@@ -30,3 +30,9 @@ Pushing a version tag (`v*.*.*`) triggers `.github/workflows/release.yml` to bui
 ```bash
 git tag v1.0.0 && git push origin v1.0.0
 ```
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).
