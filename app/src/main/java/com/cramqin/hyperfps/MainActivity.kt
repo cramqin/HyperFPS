@@ -51,6 +51,7 @@ class MainActivity : Activity() {
         const val ACTION_CONFIG_CHANGED = "com.cramqin.hyperfps.ACTION_CONFIG_CHANGED"
         const val ACTION_PING = "com.cramqin.hyperfps.ACTION_PING"
         const val ACTION_PONG = "com.cramqin.hyperfps.ACTION_PONG"
+        const val ACTION_APP_PAUSED = "com.cramqin.hyperfps.ACTION_APP_PAUSED"
         const val KEY_OVERLAY_FONT = "overlay_font"
         const val KEY_OVERLAY_CUSTOM_FONT_PATH = "overlay_custom_font_path"
         const val KEY_OVERLAY_BOLD = "overlay_bold"
@@ -110,10 +111,10 @@ class MainActivity : Activity() {
     private var overlayBold = true
     private var overlayFontSize = 13f
     private var overlayColor = "#00E676"
-    private var overlayTempColor = "#FFFFFF"
-    private var overlayWattsColor = "#FFFFFF"
-    private val tempColorDots = mutableListOf<Pair<String, View>>()
-    private val wattsColorDots = mutableListOf<Pair<String, View>>()
+    private val overlayMetricEnabled = LinkedHashMap<String, Boolean>()
+    private val overlayMetricColors = LinkedHashMap<String, String>()
+    private val metricToggleBtns = HashMap<String, TextView>()
+    private val metricColorSwatches = HashMap<String, View>()
     private var overlayBgStyle = "semi_dark"
     private var overlayShape = "rounded"
     private var overlayPadding = "normal"
@@ -191,8 +192,10 @@ class MainActivity : Activity() {
         overlayBold = prefs.getBoolean(KEY_OVERLAY_BOLD, true)
         overlayFontSize = prefs.getFloat(KEY_OVERLAY_FONT_SIZE, 13f)
         overlayColor = prefs.getString(KEY_OVERLAY_COLOR, "#00E676") ?: "#00E676"
-        overlayTempColor = prefs.getString(KEY_OVERLAY_TEMP_COLOR, "#FFFFFF") ?: "#FFFFFF"
-        overlayWattsColor = prefs.getString(KEY_OVERLAY_WATTS_COLOR, "#FFFFFF") ?: "#FFFFFF"
+        for (spec in FpsService.METRIC_SPECS) {
+            overlayMetricEnabled[spec.id] = prefs.getBoolean(spec.enableKey, spec.defaultEnabled)
+            overlayMetricColors[spec.id] = prefs.getString(spec.colorKey, spec.defaultColor) ?: spec.defaultColor
+        }
         overlayBgStyle = prefs.getString(KEY_OVERLAY_BG_STYLE, "semi_dark") ?: "semi_dark"
         overlayShape = prefs.getString(KEY_OVERLAY_SHAPE, "rounded") ?: "rounded"
         overlayPadding = prefs.getString(KEY_OVERLAY_PADDING, "normal") ?: "normal"
@@ -1506,8 +1509,10 @@ class MainActivity : Activity() {
                 overlayBold = true
                 overlayFontSize = 13f
                 overlayColor = "#00E676"
-                overlayTempColor = "#FFFFFF"
-                overlayWattsColor = "#FFFFFF"
+                for (spec in FpsService.METRIC_SPECS) {
+                    overlayMetricEnabled[spec.id] = spec.defaultEnabled
+                    overlayMetricColors[spec.id] = spec.defaultColor
+                }
                 overlayBgStyle = "semi_dark"
                 overlayShape = "rounded"
                 overlayPadding = "normal"
@@ -1718,111 +1723,92 @@ class MainActivity : Activity() {
         colorRow.addView(customColorBtn)
         customBox.addView(colorRow)
 
-        // 3b. Temperature Color (inherits FPS font family, weight, and size)
-        customBox.addView(buildSubHeader("TEMPERATURE COLOR"))
-        val tempColorRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            val lp = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            lp.bottomMargin = dp(8f)
-            layoutParams = lp
-        }
-        tempColorDots.clear()
-        colors.forEach { (hex, _) ->
-            val dot = View(this).apply {
-                val size = dp(28f)
+        // 3b. Expanded Overlay Metrics (toggle + independent color per metric; inherits FPS font settings)
+        customBox.addView(buildSubHeader("EXPANDED METRICS (TAP OVERLAY)"))
+        val metricLabels = mapOf(
+            "bat_temp" to "Battery Temp",
+            "watts" to "Watts",
+            "cpu_temp" to "CPU Temp",
+            "gpu_temp" to "GPU Temp",
+            "cpu_usage" to "CPU Usage & Hz",
+            "gpu_usage" to "GPU Usage & Hz",
+            "ram_used" to "RAM Used",
+            "ram_free" to "RAM Left"
+        )
+        metricToggleBtns.clear()
+        metricColorSwatches.clear()
+
+        for (spec in FpsService.METRIC_SPECS) {
+            val label = metricLabels[spec.id] ?: spec.id
+            val isOn = overlayMetricEnabled[spec.id] ?: spec.defaultEnabled
+            val curColor = overlayMetricColors[spec.id] ?: spec.defaultColor
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = roundedBox(Color.parseColor("#1E1E22"), 10f, Color.parseColor("#2E2E32"), 1f)
+                setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(6f)
+                }
+            }
+
+            val nameTv = TextView(this).apply {
+                text = label
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.WHITE)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            row.addView(nameTv)
+
+            val colorDot = View(this).apply {
+                val size = dp(24f)
                 layoutParams = LinearLayout.LayoutParams(size, size).apply {
-                    marginEnd = dp(8f)
+                    marginEnd = dp(10f)
                 }
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor(hex))
-                    if (overlayTempColor.equals(hex, ignoreCase = true)) {
-                        setStroke(dp(3f), Color.WHITE)
-                    }
+                    setColor(runCatching { Color.parseColor(curColor) }.getOrDefault(Color.WHITE))
+                    setStroke(dp(1.5f), Color.parseColor("#66FFFFFF"))
                 }
                 setOnClickListener {
-                    overlayTempColor = hex
-                    saveOverlayPrefs()
-                }
-            }
-            tempColorDots.add(hex to dot)
-            tempColorRow.addView(dot)
-        }
-
-        val customTempColorBtn = TextView(this).apply {
-            text = "🎨 Pick"
-            textSize = 10f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            background = roundedBox(Color.parseColor("#2C2C2E"), 8f, Color.parseColor("#38383A"), 1f)
-            setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
-            setOnClickListener {
-                showColorPickerDialog("Pick Temperature Color", overlayTempColor) { hex ->
-                    overlayTempColor = hex
-                    saveOverlayPrefs()
-                }
-            }
-        }
-        tempColorRow.addView(customTempColorBtn)
-        customBox.addView(tempColorRow)
-
-        // 3c. Watts Color (inherits FPS font family, weight, and size)
-        customBox.addView(buildSubHeader("WATTS COLOR"))
-        val wattsColorRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            val lp = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            lp.bottomMargin = dp(8f)
-            layoutParams = lp
-        }
-        wattsColorDots.clear()
-        colors.forEach { (hex, _) ->
-            val dot = View(this).apply {
-                val size = dp(28f)
-                layoutParams = LinearLayout.LayoutParams(size, size).apply {
-                    marginEnd = dp(8f)
-                }
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor(hex))
-                    if (overlayWattsColor.equals(hex, ignoreCase = true)) {
-                        setStroke(dp(3f), Color.WHITE)
+                    val activeHex = overlayMetricColors[spec.id] ?: spec.defaultColor
+                    showColorPickerDialog("Pick $label Color", activeHex) { hex ->
+                        overlayMetricColors[spec.id] = hex
+                        saveOverlayPrefs()
                     }
                 }
-                setOnClickListener {
-                    overlayWattsColor = hex
-                    saveOverlayPrefs()
-                }
             }
-            wattsColorDots.add(hex to dot)
-            wattsColorRow.addView(dot)
-        }
+            metricColorSwatches[spec.id] = colorDot
+            row.addView(colorDot)
 
-        val customWattsColorBtn = TextView(this).apply {
-            text = "🎨 Pick"
-            textSize = 10f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            background = roundedBox(Color.parseColor("#2C2C2E"), 8f, Color.parseColor("#38383A"), 1f)
-            setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
-            setOnClickListener {
-                showColorPickerDialog("Pick Watts Color", overlayWattsColor) { hex ->
-                    overlayWattsColor = hex
+            val toggleChip = TextView(this).apply {
+                text = if (isOn) "ON" else "OFF"
+                textSize = 10f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                minWidth = dp(42f)
+                setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+                setTextColor(if (isOn) Color.parseColor("#121212") else Color.parseColor("#8E8E93"))
+                background = roundedBox(
+                    if (isOn) Color.parseColor("#00E676") else Color.parseColor("#2C2C2E"),
+                    8f
+                )
+                setOnClickListener {
+                    val next = !(overlayMetricEnabled[spec.id] ?: spec.defaultEnabled)
+                    overlayMetricEnabled[spec.id] = next
                     saveOverlayPrefs()
                 }
             }
+            metricToggleBtns[spec.id] = toggleChip
+            row.addView(toggleChip)
+
+            customBox.addView(row)
         }
-        wattsColorRow.addView(customWattsColorBtn)
-        customBox.addView(wattsColorRow)
 
         // 4. Background Style
         customBox.addView(buildSubHeader("BACKGROUND STYLE"))
@@ -2095,28 +2081,29 @@ class MainActivity : Activity() {
             putBoolean(KEY_OVERLAY_BOLD, overlayBold)
             putFloat(KEY_OVERLAY_FONT_SIZE, overlayFontSize)
             putString(KEY_OVERLAY_COLOR, overlayColor)
-            putString(KEY_OVERLAY_TEMP_COLOR, overlayTempColor)
-            putString(KEY_OVERLAY_WATTS_COLOR, overlayWattsColor)
+            for (spec in FpsService.METRIC_SPECS) {
+                putBoolean(spec.enableKey, overlayMetricEnabled[spec.id] ?: spec.defaultEnabled)
+                putString(spec.colorKey, overlayMetricColors[spec.id] ?: spec.defaultColor)
+            }
             putString(KEY_OVERLAY_BG_STYLE, overlayBgStyle)
             putString(KEY_OVERLAY_SHAPE, overlayShape)
             putString(KEY_OVERLAY_PADDING, overlayPadding)
         }
-        for ((hex, dot) in tempColorDots) {
-            dot.background = GradientDrawable().apply {
+        for (spec in FpsService.METRIC_SPECS) {
+            val isOn = overlayMetricEnabled[spec.id] ?: spec.defaultEnabled
+            val curColor = overlayMetricColors[spec.id] ?: spec.defaultColor
+            metricColorSwatches[spec.id]?.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor(hex))
-                if (overlayTempColor.equals(hex, ignoreCase = true)) {
-                    setStroke(dp(3f), Color.WHITE)
-                }
+                setColor(runCatching { Color.parseColor(curColor) }.getOrDefault(Color.WHITE))
+                setStroke(dp(1.5f), Color.parseColor("#66FFFFFF"))
             }
-        }
-        for ((hex, dot) in wattsColorDots) {
-            dot.background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor(hex))
-                if (overlayWattsColor.equals(hex, ignoreCase = true)) {
-                    setStroke(dp(3f), Color.WHITE)
-                }
+            metricToggleBtns[spec.id]?.let { chip ->
+                chip.text = if (isOn) "ON" else "OFF"
+                chip.setTextColor(if (isOn) Color.parseColor("#121212") else Color.parseColor("#8E8E93"))
+                chip.background = roundedBox(
+                    if (isOn) Color.parseColor("#00E676") else Color.parseColor("#2C2C2E"),
+                    8f
+                )
             }
         }
         refreshOverlayAppearanceUi()
@@ -2239,6 +2226,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         FpsState.listener = null
         stopInAppFpsPoller()
+        runCatching { sendBroadcast(Intent(ACTION_APP_PAUSED).setPackage("com.android.systemui")) }
         if (pongReceiverRegistered) {
             runCatching { unregisterReceiver(pongReceiver) }
             pongReceiverRegistered = false

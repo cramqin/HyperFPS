@@ -29,7 +29,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
-import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.LinearLayout
@@ -37,6 +36,7 @@ import android.widget.TextView
 import android.widget.Toast
 import java.io.BufferedReader
 import java.io.BufferedWriter
+import java.io.File
 import java.io.FileInputStream
 import java.util.Locale
 import java.util.Properties
@@ -54,19 +54,13 @@ object FpsState {
 }
 
 /**
- * Foreground service that draws a small draggable FPS box over other apps
- * and streams real-time FPS data to the in-app UI.
+ * Foreground service that draws a minimal gesture-driven FPS overlay over other apps
+ * and streams real-time FPS data to the in-app UI and Status Bar.
  *
- * Positioning & Rotation Features:
- * 1. Portrait mode: sticks right next to the status bar with 0 gap/margin.
- * 2. Fullscreen / Landscape rotation: allows positioning at the very top (y = 0)
- *    when status bar is hidden.
- * 3. Notification shade auto-offset: when notification shade / status bar is swiped down
- *    over the overlay, it temporarily shifts down to avoid overlap, and automatically
- *    restores back to its exact saved top position when the shade is closed.
- * 4. Screen rotation clamping: preserves boundary bounds across device orientation changes.
- * 5. Quick Settings Tile synchronization.
- * 6. Gesture controls: single-tap cycles Collapsed -> Horizontal -> Vertical; double-tap toggles Pin lock.
+ * Gesture Controls:
+ * - Single tap: cycles Collapsed -> Horizontal (with • separator) -> Vertical (no •) -> Collapsed
+ * - Double tap: pins / unpins position lock
+ * - Drag (when unpinned): moves overlay with boundary & status bar clamping
  */
 class FpsService : Service() {
 
@@ -90,6 +84,26 @@ class FpsService : Service() {
         private const val BATTERY_UEVENT_PATH = "/sys/class/power_supply/battery/uevent"
         private val FRAMES_RE = Regex("""totalFrames\s*=\s*(\d+)""")
 
+        data class MetricSpec(
+            val id: String,
+            val enableKey: String,
+            val defaultEnabled: Boolean,
+            val colorKey: String,
+            val defaultColor: String,
+            val placeholder: String
+        )
+
+        val METRIC_SPECS = listOf(
+            MetricSpec("bat_temp", "overlay_metric_bat_temp", true, "overlay_temp_color", "#FFFFFF", "--°C"),
+            MetricSpec("watts", "overlay_metric_watts", true, "overlay_watts_color", "#FFFFFF", "--W"),
+            MetricSpec("cpu_temp", "overlay_metric_cpu_temp", false, "overlay_cpu_temp_color", "#FFAB40", "CPU --°C"),
+            MetricSpec("gpu_temp", "overlay_metric_gpu_temp", false, "overlay_gpu_temp_color", "#FF5252", "GPU --°C"),
+            MetricSpec("cpu_usage", "overlay_metric_cpu_usage", false, "overlay_cpu_usage_color", "#40C4FF", "CPU --%"),
+            MetricSpec("gpu_usage", "overlay_metric_gpu_usage", false, "overlay_gpu_usage_color", "#B388FF", "GPU --%"),
+            MetricSpec("ram_used", "overlay_metric_ram_used", false, "overlay_ram_used_color", "#FFD740", "RAM --G"),
+            MetricSpec("ram_free", "overlay_metric_ram_free", false, "overlay_ram_free_color", "#69F0AE", "FREE --G")
+        )
+
         fun updateInterval(context: Context, newIntervalMs: Long = DEFAULT_INTERVAL_MS) {
             pollingIntervalMs = DEFAULT_INTERVAL_MS
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -106,13 +120,20 @@ class FpsService : Service() {
     private lateinit var wm: WindowManager
     private var rootView: LinearLayout? = null
     private var view: TextView? = null
-    private var tempView: TextView? = null
-    private var wattsView: TextView? = null
+    private val metricViews = LinkedHashMap<String, TextView>()
+    private val separatorViews = LinkedHashMap<String, TextView>()
+    private val enabledMetrics = HashMap<String, Boolean>()
     private var worker: Thread? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var alive = false
     @Volatile private var expandMode = MODE_COLLAPSED
     @Volatile private var isPinned = false
+
+    // Cached CPU thermal zones discovered lazily
+    private var cachedCpuThermalPaths: List<String>? = null
+    private var cachedGpuThermalPaths: List<String>? = null
+    private var prevCpuTotal = -1L
+    private var prevCpuIdle = -1L
 
     private val pauseLock = Object()
     @Volatile private var screenOn = true
@@ -144,8 +165,6 @@ class FpsService : Service() {
             insets.isVisible(WindowInsets.Type.statusBars())
         } else true
 
-        val statusBarHeight = systemStatusBarHeight
-
         val bounds = if (Build.VERSION.SDK_INT >= 30) {
             wm.currentWindowMetrics.bounds
         } else {
@@ -159,8 +178,8 @@ class FpsService : Service() {
         val width = v.width.takeIf { it > 0 } ?: (60 * dp).toInt()
         val height = v.height.takeIf { it > 0 } ?: (30 * dp).toInt()
 
-        val portraitElevatedY = (statusBarHeight - (10 * dp).toInt()).coerceAtLeast((24 * dp).toInt())
-        val landscapeElevatedY = (statusBarHeight - (7 * dp).toInt()).coerceAtLeast((24 * dp).toInt())
+        val portraitElevatedY = (systemStatusBarHeight - (10 * dp).toInt()).coerceAtLeast((24 * dp).toInt())
+        val landscapeElevatedY = (systemStatusBarHeight - (7 * dp).toInt()).coerceAtLeast((24 * dp).toInt())
 
         val minY = if (isStatusBarVisible) {
             if (isLandscape) landscapeElevatedY else portraitElevatedY
@@ -207,7 +226,10 @@ class FpsService : Service() {
                     }
                 }
                 ACTION_OVERLAY_CONFIG_CHANGED -> {
-                    mainHandler.post { applyOverlayAppearance() }
+                    mainHandler.post {
+                        applyOverlayAppearance()
+                        rootView?.post { adjustPositionRunnable.run() }
+                    }
                 }
             }
         }
@@ -250,14 +272,25 @@ class FpsService : Service() {
         }
     }
 
+    private fun reloadEnabledMetrics(): Boolean {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        var anyEnabled = false
+        for (spec in METRIC_SPECS) {
+            val enabled = prefs.getBoolean(spec.enableKey, spec.defaultEnabled)
+            enabledMetrics[spec.id] = enabled
+            if (enabled) anyEnabled = true
+        }
+        return anyEnabled
+    }
+
     private fun applyOverlayAppearance() {
         val root = rootView ?: return
         val tv = view ?: return
-        val tView = tempView
-        val wView = wattsView
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val dm = resources.displayMetrics
         val dp = dm.density
+
+        reloadEnabledMetrics()
 
         val font = prefs.getString("overlay_font", "mono") ?: "mono"
         val customFontPath = prefs.getString("overlay_custom_font_path", "") ?: ""
@@ -268,10 +301,9 @@ class FpsService : Service() {
         val shape = prefs.getString("overlay_shape", "rounded") ?: "rounded"
         val paddingStyle = prefs.getString("overlay_padding", "normal") ?: "normal"
 
-        tv.textSize = fontSize
         val baseTypeface = if (font == "custom" && customFontPath.isNotBlank()) {
             runCatching {
-                val f = java.io.File(customFontPath)
+                val f = File(customFontPath)
                 if (f.exists() && f.canRead()) Typeface.createFromFile(f) else null
             }.getOrNull() ?: Typeface.MONOSPACE
         } else {
@@ -283,24 +315,44 @@ class FpsService : Service() {
             }
         }
         val tf = Typeface.create(baseTypeface, if (isBold) Typeface.BOLD else Typeface.NORMAL)
+
+        tv.textSize = fontSize
         tv.typeface = tf
         val textColor = runCatching { Color.parseColor(colorHex) }.getOrDefault(Color.parseColor("#00E676"))
         tv.setTextColor(textColor)
 
-        val tempColorHex = prefs.getString("overlay_temp_color", "#FFFFFF") ?: "#FFFFFF"
-        val tempColor = runCatching { Color.parseColor(tempColorHex) }.getOrDefault(Color.WHITE)
-        tView?.let { v ->
-            v.textSize = fontSize
-            v.typeface = tf
-            v.setTextColor(tempColor)
+        val isTransparent = (bgStyle == "transparent")
+        if (isTransparent) {
+            tv.setShadowLayer(6f, 2f, 2f, Color.BLACK)
+        } else {
+            tv.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
         }
 
-        val wattsColorHex = prefs.getString("overlay_watts_color", "#FFFFFF") ?: "#FFFFFF"
-        val wattsColor = runCatching { Color.parseColor(wattsColorHex) }.getOrDefault(Color.WHITE)
-        wView?.let { v ->
-            v.textSize = fontSize
-            v.typeface = tf
-            v.setTextColor(wattsColor)
+        // Apply inherited typography + independent color to each metric & separator
+        for (spec in METRIC_SPECS) {
+            val mView = metricViews[spec.id]
+            val mColorHex = prefs.getString(spec.colorKey, spec.defaultColor) ?: spec.defaultColor
+            val mColor = runCatching { Color.parseColor(mColorHex) }.getOrDefault(Color.WHITE)
+            mView?.let { v ->
+                v.textSize = fontSize
+                v.typeface = tf
+                v.setTextColor(mColor)
+                if (isTransparent) {
+                    v.setShadowLayer(6f, 2f, 2f, Color.BLACK)
+                } else {
+                    v.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+                }
+            }
+            separatorViews[spec.id]?.let { sep ->
+                sep.textSize = (fontSize * 0.85f).coerceAtLeast(8f)
+                sep.typeface = tf
+                sep.setTextColor(0x88FFFFFF.toInt())
+                if (isTransparent) {
+                    sep.setShadowLayer(5f, 1.5f, 1.5f, Color.BLACK)
+                } else {
+                    sep.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+                }
+            }
         }
 
         val bgColor = when (bgStyle) {
@@ -320,22 +372,15 @@ class FpsService : Service() {
         val (padH, padV) = when (paddingStyle) {
             "compact" -> Pair(6f, 2f)
             "relaxed" -> Pair(14f, 7f)
-            else -> Pair(10f, 5f)
+            else -> Pair(9f, 4f)
         }
 
-        if (bgStyle == "transparent") {
+        if (isTransparent) {
             root.background = null
-            tv.setShadowLayer(6f, 2f, 2f, Color.BLACK)
-            tView?.setShadowLayer(6f, 2f, 2f, Color.BLACK)
-            wView?.setShadowLayer(6f, 2f, 2f, Color.BLACK)
         } else {
-            tv.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
-            tView?.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
-            wView?.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
             root.background = GradientDrawable().apply {
                 setColor(bgColor)
                 this.cornerRadius = cornerRadius
-                // Subtle brighter border when pinned
                 val strokeColor = if (isPinned) 0x88FFFFFF.toInt() else 0x33FFFFFF.toInt()
                 setStroke((1 * dp).toInt(), strokeColor)
             }
@@ -346,36 +391,58 @@ class FpsService : Service() {
 
     private fun applyExpandLayout(dp: Float) {
         val root = rootView ?: return
-        val tView = tempView ?: return
-        val wView = wattsView ?: return
+        val sepPadH = (3 * dp).toInt()
+        val vertGap = (1.5f * dp).toInt().coerceAtLeast(1)
 
         when (expandMode) {
             MODE_COLLAPSED -> {
                 root.orientation = LinearLayout.HORIZONTAL
                 root.gravity = Gravity.CENTER_VERTICAL
-                tView.visibility = View.GONE
-                wView.visibility = View.GONE
+                for (spec in METRIC_SPECS) {
+                    separatorViews[spec.id]?.visibility = View.GONE
+                    metricViews[spec.id]?.visibility = View.GONE
+                }
             }
             MODE_HORIZONTAL -> {
                 root.orientation = LinearLayout.HORIZONTAL
                 root.gravity = Gravity.CENTER_VERTICAL
-                tView.setPadding((6 * dp).toInt(), 0, 0, 0)
-                wView.setPadding((6 * dp).toInt(), 0, 0, 0)
-                tView.visibility = View.VISIBLE
-                wView.visibility = View.VISIBLE
+                for (spec in METRIC_SPECS) {
+                    val enabled = enabledMetrics[spec.id] == true
+                    val sep = separatorViews[spec.id]
+                    val mv = metricViews[spec.id]
+                    if (enabled) {
+                        sep?.setPadding(sepPadH, 0, sepPadH, 0)
+                        sep?.visibility = View.VISIBLE
+                        mv?.setPadding(0, 0, 0, 0)
+                        mv?.visibility = View.VISIBLE
+                    } else {
+                        sep?.visibility = View.GONE
+                        mv?.visibility = View.GONE
+                    }
+                }
             }
             MODE_VERTICAL -> {
                 root.orientation = LinearLayout.VERTICAL
                 root.gravity = Gravity.START
-                tView.setPadding(0, (2 * dp).toInt(), 0, 0)
-                wView.setPadding(0, (2 * dp).toInt(), 0, 0)
-                tView.visibility = View.VISIBLE
-                wView.visibility = View.VISIBLE
+                for (spec in METRIC_SPECS) {
+                    val enabled = enabledMetrics[spec.id] == true
+                    // No • separator when expanded downwards
+                    separatorViews[spec.id]?.visibility = View.GONE
+                    val mv = metricViews[spec.id]
+                    if (enabled) {
+                        mv?.setPadding(0, vertGap, 0, 0)
+                        mv?.visibility = View.VISIBLE
+                    } else {
+                        mv?.visibility = View.GONE
+                    }
+                }
             }
         }
     }
 
-    private fun readBatteryMetrics(suLines: List<String>? = null): Pair<String, String>? {
+    // --- Hardware Sensor Readers (on-demand when expanded) ---
+
+    private fun parseBatteryMetrics(suLines: List<String>? = null): Pair<String, String>? {
         val props = Properties()
         var loaded = false
         if (!suLines.isNullOrEmpty()) {
@@ -406,9 +473,172 @@ class FpsService : Service() {
         val voltV = voltRaw / 1_000_000.0
         val watts = (voltV * currMa) / 1000.0
 
-        val tempStr = String.format(Locale.US, "%.1f°C", tempC)
-        val wattsStr = String.format(Locale.US, "%.2fW", watts)
-        return Pair(tempStr, wattsStr)
+        return Pair(
+            String.format(Locale.US, "%.1f°C", tempC),
+            String.format(Locale.US, "%.2fW", watts)
+        )
+    }
+
+    private fun discoverThermalZones(sh: (String) -> List<String>) {
+        if (cachedCpuThermalPaths != null && cachedGpuThermalPaths != null) return
+        val lines = sh("for z in /sys/class/thermal/thermal_zone*; do echo \"\$z|\$(cat \$z/type 2>/dev/null)\"; done")
+        val cpuList = mutableListOf<String>()
+        val gpuList = mutableListOf<String>()
+        for (line in lines) {
+            val idx = line.indexOf('|')
+            if (idx <= 0) continue
+            val path = line.substring(0, idx).trim()
+            val type = line.substring(idx + 1).trim().lowercase(Locale.US)
+            if (type.startsWith("cpu-") && !type.contains("trip")) {
+                cpuList.add("$path/temp")
+            } else if (type == "cpu_therm" && cpuList.isEmpty()) {
+                cpuList.add("$path/temp")
+            }
+            if (type.startsWith("gpuss-") || type == "gpu_therm") {
+                gpuList.add("$path/temp")
+            }
+        }
+        cachedCpuThermalPaths = cpuList.take(8)
+        cachedGpuThermalPaths = gpuList.take(4)
+    }
+
+    private fun sampleExpandedMetrics(sh: (String) -> List<String>): Map<String, String> {
+        val result = HashMap<String, String>()
+
+        val needBatTemp = enabledMetrics["bat_temp"] == true
+        val needWatts = enabledMetrics["watts"] == true
+        val needCpuTemp = enabledMetrics["cpu_temp"] == true
+        val needGpuTemp = enabledMetrics["gpu_temp"] == true
+        val needCpuUsage = enabledMetrics["cpu_usage"] == true
+        val needGpuUsage = enabledMetrics["gpu_usage"] == true
+        val needRamUsed = enabledMetrics["ram_used"] == true
+        val needRamFree = enabledMetrics["ram_free"] == true
+
+        // 1. Battery Temp & Watts
+        if (needBatTemp || needWatts) {
+            val batLines = sh("cat $BATTERY_UEVENT_PATH 2>/dev/null")
+            val metrics = parseBatteryMetrics(batLines)
+            if (needBatTemp) result["bat_temp"] = metrics?.first ?: "--°C"
+            if (needWatts) result["watts"] = metrics?.second ?: "--W"
+        }
+
+        // 2. CPU Temp
+        if (needCpuTemp) {
+            discoverThermalZones(sh)
+            val paths = cachedCpuThermalPaths.orEmpty()
+            var maxTemp = -1f
+            if (paths.isNotEmpty()) {
+                val cmd = "cat ${paths.joinToString(" ")} 2>/dev/null"
+                for (line in sh(cmd)) {
+                    val v = line.trim().toFloatOrNull() ?: continue
+                    val c = if (v > 1000f) v / 1000f else v
+                    if (c in 10f..120f && c > maxTemp) maxTemp = c
+                }
+            }
+            result["cpu_temp"] = if (maxTemp > 0f) String.format(Locale.US, "CPU %.0f°C", maxTemp) else "CPU --°C"
+        }
+
+        // 3. GPU Temp
+        if (needGpuTemp) {
+            var gpuC = -1f
+            val kgslTemp = sh("cat /sys/class/kgsl/kgsl-3d0/temp 2>/dev/null").firstOrNull()?.trim()?.toFloatOrNull()
+            if (kgslTemp != null) {
+                gpuC = if (kgslTemp > 1000f) kgslTemp / 1000f else kgslTemp
+            } else {
+                discoverThermalZones(sh)
+                val paths = cachedGpuThermalPaths.orEmpty()
+                if (paths.isNotEmpty()) {
+                    for (line in sh("cat ${paths.joinToString(" ")} 2>/dev/null")) {
+                        val v = line.trim().toFloatOrNull() ?: continue
+                        val c = if (v > 1000f) v / 1000f else v
+                        if (c in 10f..120f && c > gpuC) gpuC = c
+                    }
+                }
+            }
+            result["gpu_temp"] = if (gpuC > 0f) String.format(Locale.US, "GPU %.0f°C", gpuC) else "GPU --°C"
+        }
+
+        // 4. CPU Usage % & Peak Freq
+        if (needCpuUsage) {
+            val statLine = sh("head -n1 /proc/stat 2>/dev/null").firstOrNull().orEmpty()
+            var pctStr = "--%"
+            val parts = statLine.trim().split(Regex("\\s+"))
+            if (parts.size >= 5 && parts[0] == "cpu") {
+                val user = parts[1].toLongOrNull() ?: 0L
+                val nice = parts[2].toLongOrNull() ?: 0L
+                val sys = parts[3].toLongOrNull() ?: 0L
+                val idle = parts[4].toLongOrNull() ?: 0L
+                val iowait = parts.getOrNull(5)?.toLongOrNull() ?: 0L
+                val irq = parts.getOrNull(6)?.toLongOrNull() ?: 0L
+                val softirq = parts.getOrNull(7)?.toLongOrNull() ?: 0L
+                val steal = parts.getOrNull(8)?.toLongOrNull() ?: 0L
+                val idleAll = idle + iowait
+                val total = user + nice + sys + idleAll + irq + softirq + steal
+                if (prevCpuTotal > 0L && total > prevCpuTotal) {
+                    val dTotal = total - prevCpuTotal
+                    val dIdle = (idleAll - prevCpuIdle).coerceAtLeast(0L)
+                    val pct = (((dTotal - dIdle) * 100.0) / dTotal).coerceIn(0.0, 100.0)
+                    pctStr = "${Math.round(pct).toInt()}%"
+                }
+                prevCpuTotal = total
+                prevCpuIdle = idleAll
+            }
+
+            var maxKHz = 0L
+            for (line in sh("cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq 2>/dev/null")) {
+                val khz = line.trim().toLongOrNull() ?: continue
+                if (khz > maxKHz) maxKHz = khz
+            }
+            val freqStr = when {
+                maxKHz >= 1_000_000L -> String.format(Locale.US, "%.1fGHz", maxKHz / 1_000_000.0)
+                maxKHz > 0L -> "${maxKHz / 1000L}MHz"
+                else -> ""
+            }
+            result["cpu_usage"] = if (freqStr.isNotEmpty()) "CPU $pctStr $freqStr" else "CPU $pctStr"
+        } else {
+            prevCpuTotal = -1L
+            prevCpuIdle = -1L
+        }
+
+        // 5. GPU Usage % & Freq
+        if (needGpuUsage) {
+            val busyRaw = sh("cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null").firstOrNull()?.trim().orEmpty()
+            val busyNum = busyRaw.replace("%", "").trim().toIntOrNull()
+            val clkMhz = sh("cat /sys/class/kgsl/kgsl-3d0/clock_mhz 2>/dev/null").firstOrNull()?.trim()?.toIntOrNull()
+            val pctStr = if (busyNum != null) "${busyNum.coerceIn(0, 100)}%" else "--%"
+            val freqStr = when {
+                clkMhz != null && clkMhz >= 1000 -> String.format(Locale.US, "%.2fGHz", clkMhz / 1000.0)
+                clkMhz != null && clkMhz > 0 -> "${clkMhz}MHz"
+                else -> ""
+            }
+            result["gpu_usage"] = if (freqStr.isNotEmpty()) "GPU $pctStr $freqStr" else "GPU $pctStr"
+        }
+
+        // 6. RAM Used & RAM Left
+        if (needRamUsed || needRamFree) {
+            val memLines = sh("grep -E '^(MemTotal|MemAvailable):' /proc/meminfo 2>/dev/null")
+            var totalKb = 0L
+            var availKb = 0L
+            for (line in memLines) {
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size >= 2) {
+                    val kb = parts[1].toLongOrNull() ?: 0L
+                    if (parts[0].startsWith("MemTotal")) totalKb = kb
+                    else if (parts[0].startsWith("MemAvailable")) availKb = kb
+                }
+            }
+            if (totalKb > 0L) {
+                val usedGb = (totalKb - availKb).coerceAtLeast(0L) / 1_048_576.0
+                val freeGb = availKb.coerceAtLeast(0L) / 1_048_576.0
+                if (needRamUsed) result["ram_used"] = String.format(Locale.US, "RAM %.1fG", usedGb)
+                if (needRamFree) result["ram_free"] = String.format(Locale.US, "FREE %.1fG", freeGb)
+            } else {
+                if (needRamUsed) result["ram_used"] = "RAM --G"
+                if (needRamFree) result["ram_free"] = "FREE --G"
+            }
+        }
+
+        return result
     }
 
     override fun onDestroy() {
@@ -434,8 +664,8 @@ class FpsService : Service() {
         rootView?.let { runCatching { wm.removeView(it) } }
         rootView = null
         view = null
-        tempView = null
-        wattsView = null
+        metricViews.clear()
+        separatorViews.clear()
         FpsTileService.requestUpdate(this)
         super.onDestroy()
     }
@@ -468,6 +698,7 @@ class FpsService : Service() {
     private fun addOverlay() {
         wm = getSystemService(WindowManager::class.java)
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        // Default on first setup: Collapsed (only FPS shown)
         expandMode = prefs.getInt("overlay_expand_mode", MODE_COLLAPSED).coerceIn(MODE_COLLAPSED, MODE_VERTICAL)
         isPinned = prefs.getBoolean("overlay_pinned", false)
 
@@ -511,25 +742,30 @@ class FpsService : Service() {
         }
         root.addView(tv)
 
-        val initialMetrics = readBatteryMetrics()
-        val tView = TextView(this).apply {
-            text = initialMetrics?.first ?: "--°C"
-            includeFontPadding = false
-            isSingleLine = true
-        }
-        root.addView(tView)
+        metricViews.clear()
+        separatorViews.clear()
+        for (spec in METRIC_SPECS) {
+            val sep = TextView(this).apply {
+                text = "•"
+                includeFontPadding = false
+                isSingleLine = true
+                visibility = View.GONE
+            }
+            root.addView(sep)
+            separatorViews[spec.id] = sep
 
-        val wView = TextView(this).apply {
-            text = initialMetrics?.second ?: "--W"
-            includeFontPadding = false
-            isSingleLine = true
+            val mv = TextView(this).apply {
+                text = spec.placeholder
+                includeFontPadding = false
+                isSingleLine = true
+                visibility = View.GONE
+            }
+            root.addView(mv)
+            metricViews[spec.id] = mv
         }
-        root.addView(wView)
 
         rootView = root
         view = tv
-        tempView = tView
-        wattsView = wView
 
         applyOverlayAppearance()
 
@@ -552,17 +788,15 @@ class FpsService : Service() {
 
         val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                // Cycle: Collapsed -> Horizontal -> Vertical -> Collapsed
-                expandMode = (expandMode + 1) % 3
+                val anyEnabled = reloadEnabledMetrics()
+                if (!anyEnabled) {
+                    expandMode = MODE_COLLAPSED
+                } else {
+                    // Cycle: Collapsed -> Horizontal (with •) -> Vertical (no •) -> Collapsed
+                    expandMode = (expandMode + 1) % 3
+                }
                 prefs.edit().putInt("overlay_expand_mode", expandMode).apply()
                 applyOverlayAppearance()
-                if (expandMode != MODE_COLLAPSED) {
-                    val immediate = readBatteryMetrics()
-                    if (immediate != null) {
-                        tempView?.text = immediate.first
-                        wattsView?.text = immediate.second
-                    }
-                }
                 root.post { adjustPositionRunnable.run() }
                 return true
             }
@@ -682,7 +916,7 @@ class FpsService : Service() {
             var w: BufferedWriter? = null
             var r: BufferedReader? = null
             var lastOverlayLabel = ""
-            var lastBatteryLabel = ""
+            val lastMetricTexts = HashMap<String, String>()
 
             fun sh(cmd: String): List<String> {
                 val out = ArrayList<String>()
@@ -716,10 +950,11 @@ class FpsService : Service() {
                         if (!alive) break
                         lastTime = SystemClock.elapsedRealtimeNanos()
                         lastFrames = -1L
+                        prevCpuTotal = -1L
+                        prevCpuIdle = -1L
                     }
 
-                    val currentInterval = DEFAULT_INTERVAL_MS
-                    Thread.sleep(currentInterval)
+                    Thread.sleep(DEFAULT_INTERVAL_MS)
                     if (!screenOn || !alive) continue
 
                     val out = sh("dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | grep -m1 totalFrames")
@@ -748,17 +983,22 @@ class FpsService : Service() {
                         view?.post { view?.text = label }
                     }
 
-                    // Only sample battery temp & watts when expanded (saves I/O when collapsed)
+                    // Only sample enabled expanded metrics when expanded (0 I/O when collapsed)
                     if (expandMode != MODE_COLLAPSED) {
-                        val batLines = sh("cat $BATTERY_UEVENT_PATH 2>/dev/null")
-                        val metrics = readBatteryMetrics(batLines)
-                        val tempStr = metrics?.first ?: "--°C"
-                        val wattsStr = metrics?.second ?: "--W"
-                        val combined = "$tempStr|$wattsStr"
-                        if (combined != lastBatteryLabel) {
-                            lastBatteryLabel = combined
-                            tempView?.post { tempView?.text = tempStr }
-                            wattsView?.post { wattsView?.text = wattsStr }
+                        val sampled = sampleExpandedMetrics(::sh)
+                        val changed = HashMap<String, String>()
+                        for ((id, text) in sampled) {
+                            if (lastMetricTexts[id] != text) {
+                                lastMetricTexts[id] = text
+                                changed[id] = text
+                            }
+                        }
+                        if (changed.isNotEmpty()) {
+                            mainHandler.post {
+                                for ((id, text) in changed) {
+                                    metricViews[id]?.text = text
+                                }
+                            }
                         }
                     }
 
@@ -778,8 +1018,6 @@ class FpsService : Service() {
                         }
                         sendBroadcast(syncIntent)
 
-                        // Lightweight self-check: verify status bar acknowledged identical reading.
-                        // If mismatched or lagging, re-dispatch immediate resync.
                         val nowMs = SystemClock.elapsedRealtime()
                         if (lastStatusBarAckFps != null && lastStatusBarAckFps != fpsStr && nowMs - lastStatusBarAckTime < 3500L) {
                             mainHandler.postDelayed({
@@ -810,9 +1048,7 @@ class FpsService : Service() {
                     proc?.waitFor()
                 }
                 proc?.destroy()
-                FpsState.isRunning = false
-                FpsTileService.requestUpdate(this@FpsService)
             }
-        }, "fps-reader").apply { start() }
+        }, "hyperfps-reader").apply { start() }
     }
 }

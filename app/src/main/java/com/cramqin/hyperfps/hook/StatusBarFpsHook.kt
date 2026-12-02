@@ -57,6 +57,7 @@ object StatusBarFpsHook {
     private const val ACTION_STATUSBAR_ACK = "com.cramqin.hyperfps.ACTION_STATUSBAR_ACK"
     private const val ACTION_PING = "com.cramqin.hyperfps.ACTION_PING"
     private const val ACTION_PONG = "com.cramqin.hyperfps.ACTION_PONG"
+    private const val ACTION_APP_PAUSED = "com.cramqin.hyperfps.ACTION_APP_PAUSED"
     private const val MSG_WORKER_TICK = 200021
     private const val STATUSBAR_POLL_INTERVAL_MS = 2000L
 
@@ -85,6 +86,7 @@ object StatusBarFpsHook {
     @Volatile private var receiverRegistered = false
     @Volatile private var isDozingOrScreenOff = false
     @Volatile private var isSystemIconAreaHidden = false
+    @Volatile private var isAppInForeground = false
 
     @Volatile private var isEnabled = true
     @Volatile private var currentPosition = "right"
@@ -268,6 +270,7 @@ object StatusBarFpsHook {
             addAction(ACTION_CONFIG_CHANGED)
             addAction(ACTION_FPS_UPDATE)
             addAction(ACTION_PING)
+            addAction(ACTION_APP_PAUSED)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
@@ -277,6 +280,8 @@ object StatusBarFpsHook {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
                         isDozingOrScreenOff = true
+                        isAppInForeground = false
+                        pauseSamplingWorker()
                         updateVisibilities()
                     }
                     Intent.ACTION_SCREEN_ON -> {
@@ -287,14 +292,17 @@ object StatusBarFpsHook {
                         if (isDozingOrScreenOff) {
                             isDozingOrScreenOff = false
                         }
+                        resumeSamplingWorker()
                         updateVisibilities()
                     }
                     Intent.ACTION_USER_PRESENT -> {
                         isDozingOrScreenOff = false
                         isSystemIconAreaHidden = false
+                        resumeSamplingWorker()
                         updateVisibilities()
                     }
                     ACTION_PING -> {
+                        isAppInForeground = true
                         val pongIntent = Intent(ACTION_PONG).apply {
                             setPackage("com.cramqin.hyperfps")
                             if (isEnabled && lastFpsText != "--") {
@@ -302,6 +310,9 @@ object StatusBarFpsHook {
                             }
                         }
                         runCatching { ctx?.sendBroadcast(pongIntent) }
+                    }
+                    ACTION_APP_PAUSED -> {
+                        isAppInForeground = false
                     }
                     ACTION_CONFIG_CHANGED -> {
                         val prevEnabled = isEnabled
@@ -316,6 +327,11 @@ object StatusBarFpsHook {
                         statusBarCustomFontPath = intent.getStringExtra("custom_font_path") ?: statusBarCustomFontPath
                         if (isEnabled && !prevEnabled) {
                             lastTimestatsEnableTime = 0L
+                        }
+                        if (isEnabled && !isDozingOrScreenOff) {
+                            resumeSamplingWorker()
+                        } else {
+                            pauseSamplingWorker()
                         }
                         Log.i(TAG, "Config updated: enabled=$isEnabled, pos=$currentPosition, size=$statusBarFontSize, bold=$statusBarBold")
                         applyStyleAndLayout()
@@ -936,6 +952,7 @@ object StatusBarFpsHook {
                     mainHandler.post {
                         if (!isDozingOrScreenOff) {
                             isDozingOrScreenOff = true
+                            pauseSamplingWorker()
                             updateVisibilities()
                         }
                     }
@@ -950,11 +967,13 @@ object StatusBarFpsHook {
                 if (amount >= 0.99f && !isDozingOrScreenOff) {
                     mainHandler.post {
                         isDozingOrScreenOff = true
+                        pauseSamplingWorker()
                         updateVisibilities()
                     }
                 } else if (amount <= 0.05f && isDozingOrScreenOff) {
                     mainHandler.post {
                         isDozingOrScreenOff = false
+                        resumeSamplingWorker()
                         updateVisibilities()
                     }
                 }
@@ -1072,6 +1091,18 @@ object StatusBarFpsHook {
 
     // --- Autonomous SurfaceFlinger Timestats Polling Worker ---
 
+    private fun pauseSamplingWorker() {
+        workerHandler?.removeMessages(MSG_WORKER_TICK)
+    }
+
+    private fun resumeSamplingWorker() {
+        val h = workerHandler ?: return
+        if (isEnabled && !isDozingOrScreenOff) {
+            h.removeMessages(MSG_WORKER_TICK)
+            h.sendEmptyMessage(MSG_WORKER_TICK)
+        }
+    }
+
     private fun startSamplingWorker() {
         if (workerThread != null) return
         val thread = HandlerThread("HyperFpsStatusWorker").apply { start() }
@@ -1082,9 +1113,15 @@ object StatusBarFpsHook {
 
             override fun handleMessage(msg: Message) {
                 if (msg.what == MSG_WORKER_TICK) {
+                    if (!isEnabled || isDozingOrScreenOff) {
+                        lastTotalFrames = -1L
+                        return
+                    }
                     val nextDelay = sampleFpsAndReschedule()
                     removeMessages(MSG_WORKER_TICK)
-                    sendEmptyMessageDelayed(MSG_WORKER_TICK, nextDelay)
+                    if (isEnabled && !isDozingOrScreenOff) {
+                        sendEmptyMessageDelayed(MSG_WORKER_TICK, nextDelay)
+                    }
                 }
             }
 
@@ -1114,12 +1151,15 @@ object StatusBarFpsHook {
                                     val computedFps = (dFrames / dtSec).coerceIn(0.0, 360.0)
                                     val fpsStr = Math.round(computedFps).toInt().toString()
                                     mainHandler.post { updateFpsText(fpsStr) }
-                                    appContextRef?.get()?.let { ctx ->
-                                        val syncIntent = Intent(ACTION_STATUSBAR_ACK).apply {
-                                            setPackage("com.cramqin.hyperfps")
-                                            putExtra("fps", fpsStr)
+                                    // Only send IPC broadcast when MainActivity is actively in foreground
+                                    if (isAppInForeground) {
+                                        appContextRef?.get()?.let { ctx ->
+                                            val syncIntent = Intent(ACTION_STATUSBAR_ACK).apply {
+                                                setPackage("com.cramqin.hyperfps")
+                                                putExtra("fps", fpsStr)
+                                            }
+                                            runCatching { ctx.sendBroadcast(syncIntent) }
                                         }
-                                        runCatching { ctx.sendBroadcast(syncIntent) }
                                     }
                                 }
                             }
@@ -1136,7 +1176,9 @@ object StatusBarFpsHook {
                 return STATUSBAR_POLL_INTERVAL_MS
             }
         }
-        workerHandler?.sendEmptyMessage(MSG_WORKER_TICK)
+        if (isEnabled && !isDozingOrScreenOff) {
+            workerHandler?.sendEmptyMessage(MSG_WORKER_TICK)
+        }
     }
 
     private fun ensureTimestatsEnabled() {
