@@ -2084,7 +2084,10 @@ class MainActivity : Activity() {
         sendBroadcast(Intent(ACTION_PING).setPackage("com.android.systemui"))
 
         FpsState.listener = { fps, label ->
-            runOnUiThread { updateFpsDisplay(fps, label) }
+            runOnUiThread {
+                updateFpsDisplay(fps, label)
+                refreshUi()
+            }
         }
         if (FpsService.running && FpsState.currentFps != null) {
             updateFpsDisplay(FpsState.currentFps, FpsState.currentLabel)
