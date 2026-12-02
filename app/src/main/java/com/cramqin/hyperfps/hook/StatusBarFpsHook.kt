@@ -97,7 +97,7 @@ object StatusBarFpsHook {
     @Volatile private var statusBarCustomFontPath = ""
     @Volatile private var cachedCustomTypeface: Typeface? = null
     @Volatile private var lastCustomFontPath: String? = null
-    @Volatile private var lastFpsText = "--"
+    @Volatile private var lastFpsText = "0"
 
     private var workerThread: HandlerThread? = null
     private var workerHandler: Handler? = null
@@ -386,9 +386,22 @@ object StatusBarFpsHook {
             }
         }
 
-        // 3. Theme / Resource / Font updates
+        // 3. Block external setNetworkSpeed calls from overwriting FPS with null/speed
+        for (m in nsvCls.declaredMethods.filter { it.name == "setNetworkSpeed" }) {
+            hookMethod(module, m) { chain ->
+                val nsView = chain.thisObject as? View
+                if (nsView != null && isCustomFpsIcon(nsView)) {
+                    null
+                } else {
+                    chain.proceed()
+                }
+            }
+        }
+
+        // 4. Theme / Resource / Font / Attach updates
         for (m in nsvCls.declaredMethods.filter {
-            it.name in listOf("onDensityOrFontScaleChanged", "onMiuiThemeChanged") || it.name.startsWith("updateResources")
+            it.name in listOf("onDensityOrFontScaleChanged", "onMiuiThemeChanged", "onAttachedToWindow", "onConfigurationChanged") ||
+                it.name.startsWith("updateResources")
         }) {
             hookMethod(module, m) { chain ->
                 val res = chain.proceed()
@@ -396,12 +409,16 @@ object StatusBarFpsHook {
                 if (nsView != null && isCustomFpsIcon(nsView)) {
                     val lp = nsView.layoutParams ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
                     initStatusbarFpsIcon(nsView.context, lp, nsView)
+                    nsView.post {
+                        val postLp = nsView.layoutParams ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                        initStatusbarFpsIcon(nsView.context, postLp, nsView)
+                    }
                 }
                 res
             }
         }
 
-        // 4. Dark / Light tint changes
+        // 5. Dark / Light tint changes
         for (m in nsvCls.declaredMethods.filter {
             it.name in listOf("onDarkChanged", "onLightDarkTintChanged", "onDarkChangedWithContrast")
         }) {
@@ -605,6 +622,7 @@ object StatusBarFpsHook {
             gravity = Gravity.CENTER
             includeFontPadding = false
             isSingleLine = true
+            text = lastFpsText
         }
         iconView.addView(number)
 
@@ -620,6 +638,8 @@ object StatusBarFpsHook {
         setField(iconView, FIELD_NETWORK_SPEED_NUMBER_TEXT, number)
         setField(iconView, FIELD_NETWORK_SPEED_UNIT_TEXT, unit)
         setField(iconView, FIELD_VISIBLE_BY_CONTROLLER, true)
+        setField(iconView, "mNetworkSpeedNumber", lastFpsText)
+        setField(iconView, "mNetworkSpeedUnit", "")
 
         runCatching {
             iconView.javaClass.declaredMethods.filter { it.name.startsWith("updateResources") }.forEach {
@@ -629,6 +649,10 @@ object StatusBarFpsHook {
         }
 
         initStatusbarFpsIcon(mContext, lp, iconView)
+        iconView.post {
+            val postLp = iconView.layoutParams ?: lp
+            initStatusbarFpsIcon(iconView.context, postLp, iconView)
+        }
         return iconView
     }
 
@@ -1013,14 +1037,31 @@ object StatusBarFpsHook {
     }
 
     private fun updateFpsText(fps: String) {
-        lastFpsText = fps
+        val safeFps = fps.trim().takeIf { it.isNotEmpty() && it != "null" && it != "--" } ?: "0"
+        lastFpsText = safeFps
         for (v in leftViews) {
-            (v as? TextView)?.text = fps
+            (v as? TextView)?.text = safeFps
             syncColorWithClock(v)
         }
         for (v in rightViews) {
             val number = getField(v, FIELD_NETWORK_SPEED_NUMBER_TEXT) as? TextView ?: (v as? TextView)
-            number?.text = fps
+            setField(v, "mNetworkSpeedNumber", safeFps)
+            if (number != null) {
+                number.text = safeFps
+                val dm = number.resources?.displayMetrics
+                if (dm != null) {
+                    val expectedPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, statusBarFontSize, dm)
+                    if (java.lang.Math.abs(number.textSize - expectedPx) > 0.5f) {
+                        val lp = v.layoutParams ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                        initStatusbarFpsIcon(v.context, lp, v)
+                    } else {
+                        val expectedTransY = statusBarVerticalOffset * dm.density
+                        if (java.lang.Math.abs(number.translationY - expectedTransY) > 0.5f) {
+                            number.translationY = expectedTransY
+                        }
+                    }
+                }
+            }
             syncColorWithClock(v)
         }
     }
