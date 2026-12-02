@@ -83,6 +83,7 @@ object StatusBarFpsHook {
     @Volatile private var cachedClockRef: WeakReference<TextView>? = null
     @Volatile private var receiverRegistered = false
     @Volatile private var isDozingOrScreenOff = false
+    @Volatile private var isSystemIconAreaHidden = false
 
     @Volatile private var isEnabled = true
     @Volatile private var currentPosition = "right"
@@ -276,11 +277,20 @@ object StatusBarFpsHook {
                         isDozingOrScreenOff = true
                         updateVisibilities()
                     }
-                    Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    Intent.ACTION_SCREEN_ON -> {
+                        val km = ctx?.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+                        if (km != null && km.isKeyguardLocked) {
+                            isSystemIconAreaHidden = true
+                        }
                         if (isDozingOrScreenOff) {
                             isDozingOrScreenOff = false
-                            updateVisibilities()
                         }
+                        updateVisibilities()
+                    }
+                    Intent.ACTION_USER_PRESENT -> {
+                        isDozingOrScreenOff = false
+                        isSystemIconAreaHidden = false
+                        updateVisibilities()
                     }
                     ACTION_PING -> {
                         val pongIntent = Intent(ACTION_PONG).apply {
@@ -432,21 +442,10 @@ object StatusBarFpsHook {
                     val slots = chain.args[0] as? Array<String>
                     if (slots != null) {
                         val slotList = ArrayList(slots.toList())
-                        if (!slotList.contains(SLOT_NAME)) {
-                            val batteryIndex = slotList.indexOf("battery_info")
-                            val netSpeedIndex = slotList.indexOf("network_speed")
-                            val validIndices = listOf(batteryIndex, netSpeedIndex).filter { it >= 0 }
-                            val insertIndex = if (validIndices.isNotEmpty()) {
-                                validIndices.minOrNull()!!
-                            } else {
-                                val wifiIndex = slotList.indexOf("wifi")
-                                val mobileIndex = slotList.indexOf("mobile")
-                                val signalIndices = listOf(wifiIndex, mobileIndex).filter { it >= 0 }
-                                if (signalIndices.isNotEmpty()) signalIndices.minOrNull()!! else 0
-                            }
-                            slotList.add(insertIndex, SLOT_NAME)
-                            chain.args[0] = slotList.toTypedArray()
-                        }
+                        slotList.remove(SLOT_NAME)
+                        // Index 0 guarantees leftmost position before both battery_info and network_speed
+                        slotList.add(0, SLOT_NAME)
+                        chain.args[0] = slotList.toTypedArray()
                     }
                     chain.proceed()
                 }
@@ -461,22 +460,13 @@ object StatusBarFpsHook {
 
             val slots = getField(statusBarIconList, "mSlots") as? MutableList<Any> ?: return
             val fpsSlot = slots.firstOrNull { (getField(it, "mName") as? String) == SLOT_NAME } ?: return
-            slots.remove(fpsSlot)
-
-            val batteryIndex = slots.indexOfFirst { (getField(it, "mName") as? String) == "battery_info" }
-            val netSpeedIndex = slots.indexOfFirst { (getField(it, "mName") as? String) == "network_speed" }
-            val validIndices = listOf(batteryIndex, netSpeedIndex).filter { it >= 0 }
-            val insertIndex = if (validIndices.isNotEmpty()) {
-                validIndices.minOrNull()!!
-            } else {
-                val wifiIndex = slots.indexOfFirst { (getField(it, "mName") as? String) == "wifi" }
-                val mobileIndex = slots.indexOfFirst { (getField(it, "mName") as? String) == "mobile" }
-                val signalIndices = listOf(wifiIndex, mobileIndex).filter { it >= 0 }
-                if (signalIndices.isNotEmpty()) signalIndices.minOrNull()!! else 0
+            val currentIdx = slots.indexOf(fpsSlot)
+            if (currentIdx != 0) {
+                slots.remove(fpsSlot)
+                // Index 0 guarantees leftmost position before both HyperCeiler battery_info and stock network_speed
+                slots.add(0, fpsSlot)
+                Log.i(TAG, "OS4 status bar slots: $SLOT_NAME moved to leftmost index 0 (was $currentIdx)")
             }
-
-            slots.add(insertIndex, fpsSlot)
-            Log.i(TAG, "OS4 status bar slots: $SLOT_NAME positioned to the left at index $insertIndex (batteryIndex=$batteryIndex, netSpeedIndex=$netSpeedIndex)")
         }.onFailure {
             Log.w(TAG, "setupOS4Slots failed", it)
         }
@@ -497,6 +487,9 @@ object StatusBarFpsHook {
     }
 
     private fun registerIconToController(classLoader: ClassLoader, iconController: Any) {
+        // Re-verify slot order before registering icon (handles any module load order vs HyperCeiler)
+        getField(iconController, "mStatusBarIconList")?.let { setupOS4Slots(it) }
+
         runCatching {
             callMethod(iconController, "setIcon", null, SLOT_NAME, 0)
         }.onFailure {
@@ -739,6 +732,22 @@ object StatusBarFpsHook {
         clockView: View?
     ) {
         val container = targetContainer ?: return
+        // Never inject into keyguard / lockscreen / QS header containers (prevents overlapping carrier text / duplicates)
+        var check: View? = container
+        while (check != null) {
+            val clsName = check.javaClass.name
+            val resName = runCatching {
+                if (check.id != View.NO_ID) check.resources.getResourceEntryName(check.id) else ""
+            }.getOrDefault("")
+            if (clsName.contains("Keyguard", ignoreCase = true) ||
+                resName.contains("keyguard", ignoreCase = true) ||
+                clsName.contains("Header", ignoreCase = true)
+            ) {
+                return
+            }
+            check = check.parent as? View
+        }
+
         val existing = container.findViewWithTag<View>(TAG_LEFT)
         if (existing != null) {
             if (!leftViews.contains(existing)) leftViews.add(existing)
@@ -832,11 +841,6 @@ object StatusBarFpsHook {
                         if (clock != null) {
                             mainHandler.post {
                                 cachedClockRef = WeakReference(clock)
-                                val container = clock.parent as? ViewGroup
-                                val context = clock.context
-                                if (container != null && context != null && container.findViewWithTag<View>(TAG_LEFT) == null) {
-                                    injectToLeftContainer(context, container, clock)
-                                }
                                 for (v in leftViews) syncColorWithClock(v, clock)
                                 for (v in rightViews) syncColorWithClock(v, clock)
                             }
@@ -859,8 +863,8 @@ object StatusBarFpsHook {
                 hookMethod(module, m) { chain ->
                     val res = chain.proceed()
                     mainHandler.post {
-                        if (isDozingOrScreenOff) {
-                            isDozingOrScreenOff = false
+                        if (isSystemIconAreaHidden) {
+                            isSystemIconAreaHidden = false
                             updateVisibilities()
                         }
                     }
@@ -871,8 +875,8 @@ object StatusBarFpsHook {
                 hookMethod(module, m) { chain ->
                     val res = chain.proceed()
                     mainHandler.post {
-                        if (!isDozingOrScreenOff) {
-                            isDozingOrScreenOff = true
+                        if (!isSystemIconAreaHidden) {
+                            isSystemIconAreaHidden = true
                             updateVisibilities()
                         }
                     }
@@ -974,7 +978,7 @@ object StatusBarFpsHook {
 
     private fun updateVisibilities() {
         mainHandler.post {
-            val showLeft = isEnabled && currentPosition == "left" && !isDozingOrScreenOff
+            val showLeft = isEnabled && currentPosition == "left" && !isDozingOrScreenOff && !isSystemIconAreaHidden
             for (v in leftViews) {
                 v.visibility = if (showLeft) View.VISIBLE else View.GONE
                 if (showLeft) {
