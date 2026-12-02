@@ -2050,6 +2050,10 @@ class MainActivity : Activity() {
                     }
                 }
                 FpsService.ACTION_STATUSBAR_ACK -> {
+                    if (!isLsposedActive) {
+                        isLsposedActive = true
+                        runOnUiThread { refreshCapabilityUi() }
+                    }
                     if (!FpsService.running) {
                         val fpsVal = intent.getStringExtra("fps")?.toDoubleOrNull()
                         if (fpsVal != null) {
@@ -2272,12 +2276,15 @@ class MainActivity : Activity() {
             fpsStatusPill.setTextColor(Color.parseColor("#FF5252"))
             fpsStatusPill.background = roundedBox(Color.parseColor("#321313"), 10f, Color.parseColor("#FF5252"), 1f)
         } else {
-            fpsNumberView.text = "--"
-            fpsNumberView.setTextColor(Color.parseColor("#FFD600"))
-            fpsUnitView.setTextColor(Color.parseColor("#FFD600"))
-            fpsStatusPill.text = "🟡 Sampling SurfaceFlinger..."
-            fpsStatusPill.setTextColor(Color.parseColor("#FFD600"))
-            fpsStatusPill.background = roundedBox(Color.parseColor("#322B13"), 10f, Color.parseColor("#FFD600"), 1f)
+            val currentText = fpsNumberView.text?.toString()
+            if (currentText.isNullOrEmpty() || currentText == "--" || currentText == "no root") {
+                fpsNumberView.text = "--"
+                fpsNumberView.setTextColor(Color.parseColor("#FFD600"))
+                fpsUnitView.setTextColor(Color.parseColor("#FFD600"))
+                fpsStatusPill.text = "🟡 Sampling SurfaceFlinger..."
+                fpsStatusPill.setTextColor(Color.parseColor("#FFD600"))
+                fpsStatusPill.background = roundedBox(Color.parseColor("#322B13"), 10f, Color.parseColor("#FFD600"), 1f)
+            }
         }
     }
 
