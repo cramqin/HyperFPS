@@ -24,14 +24,17 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.FileInputStream
@@ -63,7 +66,7 @@ object FpsState {
  *    restores back to its exact saved top position when the shade is closed.
  * 4. Screen rotation clamping: preserves boundary bounds across device orientation changes.
  * 5. Quick Settings Tile synchronization.
- * 6. Expandable battery temperature & wattage readout, position pin lock, and quick close.
+ * 6. Gesture controls: single-tap cycles Collapsed -> Horizontal -> Vertical; double-tap toggles Pin lock.
  */
 class FpsService : Service() {
 
@@ -74,6 +77,10 @@ class FpsService : Service() {
         const val ACTION_FPS_UPDATE = "com.cramqin.hyperfps.ACTION_FPS_UPDATE"
         const val ACTION_STATUSBAR_ACK = "com.cramqin.hyperfps.ACTION_STATUSBAR_ACK"
         const val ACTION_OVERLAY_CONFIG_CHANGED = "com.cramqin.hyperfps.ACTION_OVERLAY_CONFIG_CHANGED"
+
+        private const val MODE_COLLAPSED = 0
+        private const val MODE_HORIZONTAL = 1
+        private const val MODE_VERTICAL = 2
 
         @Volatile var running = false
         @Volatile var pollingIntervalMs = DEFAULT_INTERVAL_MS
@@ -101,13 +108,10 @@ class FpsService : Service() {
     private var view: TextView? = null
     private var tempView: TextView? = null
     private var wattsView: TextView? = null
-    private var expandBtn: TextView? = null
-    private var pinBtn: TextView? = null
-    private var closeBtn: TextView? = null
     private var worker: Thread? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var alive = false
-    @Volatile private var isExpanded = false
+    @Volatile private var expandMode = MODE_COLLAPSED
     @Volatile private var isPinned = false
 
     private val pauseLock = Object()
@@ -299,11 +303,6 @@ class FpsService : Service() {
             v.setTextColor(wattsColor)
         }
 
-        val btnSize = (fontSize * 0.88f).coerceIn(10f, 15f)
-        expandBtn?.textSize = btnSize
-        pinBtn?.textSize = (btnSize * 0.92f).coerceAtLeast(9f)
-        closeBtn?.textSize = btnSize
-
         val bgColor = when (bgStyle) {
             "solid" -> 0xFF121212.toInt()
             "translucent" -> 0x66121212.toInt()
@@ -312,7 +311,7 @@ class FpsService : Service() {
         }
 
         val cornerRadius = when (shape) {
-            "pill" -> 999f * dp
+            "pill" -> if (expandMode == MODE_VERTICAL) 14f * dp else 999f * dp
             "soft" -> 4f * dp
             "rect" -> 0f
             else -> 8f * dp
@@ -329,39 +328,51 @@ class FpsService : Service() {
             tv.setShadowLayer(6f, 2f, 2f, Color.BLACK)
             tView?.setShadowLayer(6f, 2f, 2f, Color.BLACK)
             wView?.setShadowLayer(6f, 2f, 2f, Color.BLACK)
-            expandBtn?.setShadowLayer(5f, 1.5f, 1.5f, Color.BLACK)
-            pinBtn?.setShadowLayer(5f, 1.5f, 1.5f, Color.BLACK)
-            closeBtn?.setShadowLayer(5f, 1.5f, 1.5f, Color.BLACK)
         } else {
             tv.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
             tView?.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
             wView?.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
-            expandBtn?.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
-            pinBtn?.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
-            closeBtn?.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
             root.background = GradientDrawable().apply {
                 setColor(bgColor)
                 this.cornerRadius = cornerRadius
-                setStroke((1 * dp).toInt(), 0x33FFFFFF.toInt())
+                // Subtle brighter border when pinned
+                val strokeColor = if (isPinned) 0x88FFFFFF.toInt() else 0x33FFFFFF.toInt()
+                setStroke((1 * dp).toInt(), strokeColor)
             }
         }
         root.setPadding((padH * dp).toInt(), (padV * dp).toInt(), (padH * dp).toInt(), (padV * dp).toInt())
-        updateControlButtonStates()
+        applyExpandLayout(dp)
     }
 
-    private fun updateControlButtonStates() {
-        expandBtn?.text = if (isExpanded) "◂" else "▸"
-        expandBtn?.setTextColor(0xCCFFFFFF.toInt())
+    private fun applyExpandLayout(dp: Float) {
+        val root = rootView ?: return
+        val tView = tempView ?: return
+        val wView = wattsView ?: return
 
-        pinBtn?.text = "📌"
-        pinBtn?.alpha = if (isPinned) 1.0f else 0.35f
-
-        closeBtn?.text = "✕"
-        closeBtn?.setTextColor(0xB3FFFFFF.toInt())
-
-        val metricsVis = if (isExpanded) View.VISIBLE else View.GONE
-        tempView?.visibility = metricsVis
-        wattsView?.visibility = metricsVis
+        when (expandMode) {
+            MODE_COLLAPSED -> {
+                root.orientation = LinearLayout.HORIZONTAL
+                root.gravity = Gravity.CENTER_VERTICAL
+                tView.visibility = View.GONE
+                wView.visibility = View.GONE
+            }
+            MODE_HORIZONTAL -> {
+                root.orientation = LinearLayout.HORIZONTAL
+                root.gravity = Gravity.CENTER_VERTICAL
+                tView.setPadding((6 * dp).toInt(), 0, 0, 0)
+                wView.setPadding((6 * dp).toInt(), 0, 0, 0)
+                tView.visibility = View.VISIBLE
+                wView.visibility = View.VISIBLE
+            }
+            MODE_VERTICAL -> {
+                root.orientation = LinearLayout.VERTICAL
+                root.gravity = Gravity.START
+                tView.setPadding(0, (2 * dp).toInt(), 0, 0)
+                wView.setPadding(0, (2 * dp).toInt(), 0, 0)
+                tView.visibility = View.VISIBLE
+                wView.visibility = View.VISIBLE
+            }
+        }
     }
 
     private fun readBatteryMetrics(suLines: List<String>? = null): Pair<String, String>? {
@@ -425,9 +436,6 @@ class FpsService : Service() {
         view = null
         tempView = null
         wattsView = null
-        expandBtn = null
-        pinBtn = null
-        closeBtn = null
         FpsTileService.requestUpdate(this)
         super.onDestroy()
     }
@@ -460,11 +468,12 @@ class FpsService : Service() {
     private fun addOverlay() {
         wm = getSystemService(WindowManager::class.java)
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        isExpanded = prefs.getBoolean("overlay_expanded", false)
+        expandMode = prefs.getInt("overlay_expand_mode", MODE_COLLAPSED).coerceIn(MODE_COLLAPSED, MODE_VERTICAL)
         isPinned = prefs.getBoolean("overlay_pinned", false)
 
         val dm = resources.displayMetrics
         val dp = dm.density
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
 
         val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
         val systemStatusBarHeight = if (resId > 0) resources.getDimensionPixelSize(resId) else (28 * dp).toInt()
@@ -507,8 +516,6 @@ class FpsService : Service() {
             text = initialMetrics?.first ?: "--°C"
             includeFontPadding = false
             isSingleLine = true
-            setPadding((6 * dp).toInt(), 0, 0, 0)
-            visibility = if (isExpanded) View.VISIBLE else View.GONE
         }
         root.addView(tView)
 
@@ -516,66 +523,13 @@ class FpsService : Service() {
             text = initialMetrics?.second ?: "--W"
             includeFontPadding = false
             isSingleLine = true
-            setPadding((6 * dp).toInt(), 0, 0, 0)
-            visibility = if (isExpanded) View.VISIBLE else View.GONE
         }
         root.addView(wView)
-
-        val btnPadH = (4 * dp).toInt()
-        val btnPadV = (1 * dp).toInt()
-
-        val expBtn = TextView(this).apply {
-            text = if (isExpanded) "◂" else "▸"
-            includeFontPadding = false
-            gravity = Gravity.CENTER
-            setPadding((6 * dp).toInt(), btnPadV, btnPadH, btnPadV)
-            setOnClickListener {
-                isExpanded = !isExpanded
-                prefs.edit().putBoolean("overlay_expanded", isExpanded).apply()
-                applyOverlayAppearance()
-                if (isExpanded) {
-                    val immediate = readBatteryMetrics()
-                    if (immediate != null) {
-                        tempView?.text = immediate.first
-                        wattsView?.text = immediate.second
-                    }
-                }
-                root.post { adjustPositionRunnable.run() }
-            }
-        }
-        root.addView(expBtn)
-
-        val pBtn = TextView(this).apply {
-            text = "📌"
-            includeFontPadding = false
-            gravity = Gravity.CENTER
-            setPadding(btnPadH, btnPadV, btnPadH, btnPadV)
-            setOnClickListener {
-                isPinned = !isPinned
-                prefs.edit().putBoolean("overlay_pinned", isPinned).apply()
-                updateControlButtonStates()
-            }
-        }
-        root.addView(pBtn)
-
-        val cBtn = TextView(this).apply {
-            text = "✕"
-            includeFontPadding = false
-            gravity = Gravity.CENTER
-            setPadding(btnPadH, btnPadV, 0, btnPadV)
-            setOnClickListener {
-                stopSelf()
-            }
-        }
-        root.addView(cBtn)
 
         rootView = root
         view = tv
         tempView = tView
         wattsView = wView
-        expandBtn = expBtn
-        pinBtn = pBtn
-        closeBtn = cBtn
 
         applyOverlayAppearance()
 
@@ -596,17 +550,57 @@ class FpsService : Service() {
             }
         }
 
-        // Drag to move with dynamic screen boundary and strict status bar collision (locked when pinned)
+        val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                // Cycle: Collapsed -> Horizontal -> Vertical -> Collapsed
+                expandMode = (expandMode + 1) % 3
+                prefs.edit().putInt("overlay_expand_mode", expandMode).apply()
+                applyOverlayAppearance()
+                if (expandMode != MODE_COLLAPSED) {
+                    val immediate = readBatteryMetrics()
+                    if (immediate != null) {
+                        tempView?.text = immediate.first
+                        wattsView?.text = immediate.second
+                    }
+                }
+                root.post { adjustPositionRunnable.run() }
+                return true
+            }
+
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                isPinned = !isPinned
+                prefs.edit().putBoolean("overlay_pinned", isPinned).apply()
+                applyOverlayAppearance()
+                Toast.makeText(
+                    this@FpsService,
+                    if (isPinned) "Overlay pinned" else "Overlay unpinned",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return true
+            }
+        })
+
+        // Drag to move (when unpinned) + single-tap expand cycle + double-tap pin/unpin
         var startX = 0; var startY = 0; var touchX = 0f; var touchY = 0f
+        var isDragging = false
         root.setOnTouchListener { v, e ->
-            if (isPinned) return@setOnTouchListener false
+            gestureDetector.onTouchEvent(e)
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    isUserInteracting = true
-                    insetsDebounceHandler.removeCallbacks(adjustPositionRunnable)
+                    isDragging = false
                     startX = lp.x; startY = lp.y; touchX = e.rawX; touchY = e.rawY
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (isPinned) return@setOnTouchListener true
+                    val dx = e.rawX - touchX
+                    val dy = e.rawY - touchY
+                    if (!isDragging && (dx * dx + dy * dy) > (touchSlop * touchSlop)) {
+                        isDragging = true
+                        isUserInteracting = true
+                        insetsDebounceHandler.removeCallbacks(adjustPositionRunnable)
+                    }
+                    if (!isDragging) return@setOnTouchListener true
+
                     val width = v.width.takeIf { it > 0 } ?: (80 * dp).toInt()
                     val height = v.height.takeIf { it > 0 } ?: (30 * dp).toInt()
 
@@ -640,23 +634,26 @@ class FpsService : Service() {
                     val maxX = (screenW - width).coerceAtLeast(0)
                     val maxY = (screenH - height).coerceAtLeast(minY)
 
-                    val targetX = (startX + (e.rawX - touchX).toInt()).coerceIn(0, maxX)
-                    val targetY = (startY + (e.rawY - touchY).toInt()).coerceIn(minY, maxY)
+                    val targetX = (startX + dx.toInt()).coerceIn(0, maxX)
+                    val targetY = (startY + dy.toInt()).coerceIn(minY, maxY)
 
                     lp.x = targetX
                     lp.y = targetY
                     wm.updateViewLayout(v, lp)
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    isUserInteracting = false
-                    val isLandscapeNow = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-                    if (isLandscapeNow) {
-                        userLandscapeY = lp.y
-                    } else {
-                        userPortraitY = lp.y
+                    if (isDragging) {
+                        isDragging = false
+                        isUserInteracting = false
+                        val isLandscapeNow = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                        if (isLandscapeNow) {
+                            userLandscapeY = lp.y
+                        } else {
+                            userPortraitY = lp.y
+                        }
+                        insetsDebounceHandler.removeCallbacks(adjustPositionRunnable)
+                        insetsDebounceHandler.postDelayed(adjustPositionRunnable, 150L)
                     }
-                    insetsDebounceHandler.removeCallbacks(adjustPositionRunnable)
-                    insetsDebounceHandler.postDelayed(adjustPositionRunnable, 150L)
                 }
             }
             true
@@ -752,7 +749,7 @@ class FpsService : Service() {
                     }
 
                     // Only sample battery temp & watts when expanded (saves I/O when collapsed)
-                    if (isExpanded) {
+                    if (expandMode != MODE_COLLAPSED) {
                         val batLines = sh("cat $BATTERY_UEVENT_PATH 2>/dev/null")
                         val metrics = readBatteryMetrics(batLines)
                         val tempStr = metrics?.first ?: "--°C"

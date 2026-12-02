@@ -9,7 +9,7 @@ A lightweight root & LSPosed real-time FPS monitor for Xiaomi HyperOS. Measures 
 ## Features
 
 - **Native Status Bar FPS** — Integrated directly into `StatusBarIconController` / `IconManager` (right side, leftmost slot, including Lockscreen & Quick Status Bar) or beside the clock (left side, unlocked only). Coexists cleanly with HyperCeiler.
-- **Floating Overlay** — Draggable, boundary-clamped overlay with expand (battery temperature & wattage), pin-lock, and close buttons, plus a Quick Settings tile and `system_server` exemption so it stays visible over Settings and secure dialogs.
+- **Floating Overlay** — Minimal draggable overlay with gesture controls (single-tap cycles Collapsed → Horizontal → Vertical with battery temp & watts; double-tap pins/unpins position), Quick Settings tile, and `system_server` exemption over Settings and secure dialogs.
 - **Customizable Typography** — Adjust font size, weight, colors, background, margins, vertical offset, or load a custom `.ttf` / `.otf` font.
 - **Battery-First Single-Producer Sync** — Only one SurfaceFlinger poller runs at a time across the Overlay, Status Bar, and App, keeping all enabled displays in exact sync and halting all polling when the screen is off or the app is backgrounded.
 
