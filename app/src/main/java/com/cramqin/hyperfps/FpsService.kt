@@ -281,10 +281,13 @@ class FpsService : Service() {
         val textColor = runCatching { Color.parseColor(colorHex) }.getOrDefault(Color.parseColor("#00E676"))
         tv.setTextColor(textColor)
 
+        val detailsColorHex = prefs.getString("overlay_details_color", "#FFFFFF") ?: "#FFFFFF"
+        val detailsColor = runCatching { Color.parseColor(detailsColorHex) }.getOrDefault(Color.WHITE)
         details?.let { d ->
-            d.textSize = (fontSize * 0.85f).coerceAtLeast(9f)
-            d.typeface = Typeface.create(baseTypeface, Typeface.NORMAL)
-            d.setTextColor(Color.parseColor("#E0FFFFFF"))
+            // Inherit font size & typeface (family + bold) from FPS; only color is independently controlled
+            d.textSize = fontSize
+            d.typeface = tf
+            d.setTextColor(detailsColor)
         }
 
         val btnSize = (fontSize * 0.88f).coerceIn(10f, 15f)
@@ -300,7 +303,7 @@ class FpsService : Service() {
         }
 
         val cornerRadius = when (shape) {
-            "pill" -> if (isExpanded) 14f * dp else 999f * dp
+            "pill" -> 999f * dp
             "soft" -> 4f * dp
             "rect" -> 0f
             else -> 8f * dp
@@ -315,7 +318,7 @@ class FpsService : Service() {
         if (bgStyle == "transparent") {
             root.background = null
             tv.setShadowLayer(6f, 2f, 2f, Color.BLACK)
-            details?.setShadowLayer(5f, 1.5f, 1.5f, Color.BLACK)
+            details?.setShadowLayer(6f, 2f, 2f, Color.BLACK)
             expandBtn?.setShadowLayer(5f, 1.5f, 1.5f, Color.BLACK)
             pinBtn?.setShadowLayer(5f, 1.5f, 1.5f, Color.BLACK)
             closeBtn?.setShadowLayer(5f, 1.5f, 1.5f, Color.BLACK)
@@ -336,7 +339,7 @@ class FpsService : Service() {
     }
 
     private fun updateControlButtonStates() {
-        expandBtn?.text = if (isExpanded) "▴" else "▾"
+        expandBtn?.text = if (isExpanded) "◂" else "▸"
         expandBtn?.setTextColor(0xCCFFFFFF.toInt())
 
         pinBtn?.text = "📌"
@@ -472,11 +475,6 @@ class FpsService : Service() {
         }
 
         val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.START
-        }
-
-        val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
@@ -486,13 +484,22 @@ class FpsService : Service() {
             includeFontPadding = false
             isSingleLine = true
         }
-        topRow.addView(tv)
+        root.addView(tv)
+
+        val details = TextView(this).apply {
+            text = readBatteryMetrics() ?: "--°C • --W"
+            includeFontPadding = false
+            isSingleLine = true
+            setPadding((6 * dp).toInt(), 0, 0, 0)
+            visibility = if (isExpanded) View.VISIBLE else View.GONE
+        }
+        root.addView(details)
 
         val btnPadH = (4 * dp).toInt()
         val btnPadV = (1 * dp).toInt()
 
         val expBtn = TextView(this).apply {
-            text = if (isExpanded) "▴" else "▾"
+            text = if (isExpanded) "◂" else "▸"
             includeFontPadding = false
             gravity = Gravity.CENTER
             setPadding((6 * dp).toInt(), btnPadV, btnPadH, btnPadV)
@@ -509,7 +516,7 @@ class FpsService : Service() {
                 root.post { adjustPositionRunnable.run() }
             }
         }
-        topRow.addView(expBtn)
+        root.addView(expBtn)
 
         val pBtn = TextView(this).apply {
             text = "📌"
@@ -522,7 +529,7 @@ class FpsService : Service() {
                 updateControlButtonStates()
             }
         }
-        topRow.addView(pBtn)
+        root.addView(pBtn)
 
         val cBtn = TextView(this).apply {
             text = "✕"
@@ -533,18 +540,7 @@ class FpsService : Service() {
                 stopSelf()
             }
         }
-        topRow.addView(cBtn)
-
-        root.addView(topRow)
-
-        val details = TextView(this).apply {
-            text = readBatteryMetrics() ?: "--°C • --W"
-            includeFontPadding = false
-            isSingleLine = true
-            setPadding(0, (3 * dp).toInt(), 0, 0)
-            visibility = if (isExpanded) View.VISIBLE else View.GONE
-        }
-        root.addView(details)
+        root.addView(cBtn)
 
         rootView = root
         view = tv

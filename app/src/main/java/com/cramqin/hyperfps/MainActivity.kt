@@ -56,6 +56,7 @@ class MainActivity : Activity() {
         const val KEY_OVERLAY_BOLD = "overlay_bold"
         const val KEY_OVERLAY_FONT_SIZE = "overlay_font_size"
         const val KEY_OVERLAY_COLOR = "overlay_color"
+        const val KEY_OVERLAY_DETAILS_COLOR = "overlay_details_color"
         const val KEY_OVERLAY_BG_STYLE = "overlay_bg_style"
         const val KEY_OVERLAY_SHAPE = "overlay_shape"
         const val KEY_OVERLAY_PADDING = "overlay_padding"
@@ -108,6 +109,8 @@ class MainActivity : Activity() {
     private var overlayBold = true
     private var overlayFontSize = 13f
     private var overlayColor = "#00E676"
+    private var overlayDetailsColor = "#FFFFFF"
+    private val detailsColorDots = mutableListOf<Pair<String, View>>()
     private var overlayBgStyle = "semi_dark"
     private var overlayShape = "rounded"
     private var overlayPadding = "normal"
@@ -185,6 +188,7 @@ class MainActivity : Activity() {
         overlayBold = prefs.getBoolean(KEY_OVERLAY_BOLD, true)
         overlayFontSize = prefs.getFloat(KEY_OVERLAY_FONT_SIZE, 13f)
         overlayColor = prefs.getString(KEY_OVERLAY_COLOR, "#00E676") ?: "#00E676"
+        overlayDetailsColor = prefs.getString(KEY_OVERLAY_DETAILS_COLOR, "#FFFFFF") ?: "#FFFFFF"
         overlayBgStyle = prefs.getString(KEY_OVERLAY_BG_STYLE, "semi_dark") ?: "semi_dark"
         overlayShape = prefs.getString(KEY_OVERLAY_SHAPE, "rounded") ?: "rounded"
         overlayPadding = prefs.getString(KEY_OVERLAY_PADDING, "normal") ?: "normal"
@@ -1498,6 +1502,7 @@ class MainActivity : Activity() {
                 overlayBold = true
                 overlayFontSize = 13f
                 overlayColor = "#00E676"
+                overlayDetailsColor = "#FFFFFF"
                 overlayBgStyle = "semi_dark"
                 overlayShape = "rounded"
                 overlayPadding = "normal"
@@ -1707,6 +1712,59 @@ class MainActivity : Activity() {
         }
         colorRow.addView(customColorBtn)
         customBox.addView(colorRow)
+
+        // 3b. Expanded Temp & Watts Color (inherits FPS font family, weight, and size)
+        customBox.addView(buildSubHeader("TEMP & WATTS COLOR"))
+        val detailsColorRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.bottomMargin = dp(8f)
+            layoutParams = lp
+        }
+        detailsColorDots.clear()
+        colors.forEach { (hex, _) ->
+            val dot = View(this).apply {
+                val size = dp(28f)
+                layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                    marginEnd = dp(8f)
+                }
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor(hex))
+                    if (overlayDetailsColor.equals(hex, ignoreCase = true)) {
+                        setStroke(dp(3f), Color.WHITE)
+                    }
+                }
+                setOnClickListener {
+                    overlayDetailsColor = hex
+                    saveOverlayPrefs()
+                }
+            }
+            detailsColorDots.add(hex to dot)
+            detailsColorRow.addView(dot)
+        }
+
+        val customDetailsColorBtn = TextView(this).apply {
+            text = "🎨 Pick"
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = roundedBox(Color.parseColor("#2C2C2E"), 8f, Color.parseColor("#38383A"), 1f)
+            setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+            setOnClickListener {
+                showColorPickerDialog("Pick Temp & Watts Color", overlayDetailsColor) { hex ->
+                    overlayDetailsColor = hex
+                    saveOverlayPrefs()
+                }
+            }
+        }
+        detailsColorRow.addView(customDetailsColorBtn)
+        customBox.addView(detailsColorRow)
 
         // 4. Background Style
         customBox.addView(buildSubHeader("BACKGROUND STYLE"))
@@ -1979,9 +2037,19 @@ class MainActivity : Activity() {
             putBoolean(KEY_OVERLAY_BOLD, overlayBold)
             putFloat(KEY_OVERLAY_FONT_SIZE, overlayFontSize)
             putString(KEY_OVERLAY_COLOR, overlayColor)
+            putString(KEY_OVERLAY_DETAILS_COLOR, overlayDetailsColor)
             putString(KEY_OVERLAY_BG_STYLE, overlayBgStyle)
             putString(KEY_OVERLAY_SHAPE, overlayShape)
             putString(KEY_OVERLAY_PADDING, overlayPadding)
+        }
+        for ((hex, dot) in detailsColorDots) {
+            dot.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor(hex))
+                if (overlayDetailsColor.equals(hex, ignoreCase = true)) {
+                    setStroke(dp(3f), Color.WHITE)
+                }
+            }
         }
         refreshOverlayAppearanceUi()
         dispatchOverlayConfig()
