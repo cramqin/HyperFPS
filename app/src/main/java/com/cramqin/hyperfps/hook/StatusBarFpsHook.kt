@@ -590,11 +590,15 @@ object StatusBarFpsHook {
         iconView.tag = TAG_RIGHT
         iconView.setTag(TAG_FPS_ICON_KEY, ICON_TYPE)
         iconView.layoutParams = lp
+        (iconView as? LinearLayout)?.gravity = Gravity.CENTER_VERTICAL
 
         val number = TextView(mContext).apply {
             tag = TAG_NETWORK_SPEED_NUMBER
-            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            gravity = Gravity.CENTER
+            includeFontPadding = false
             isSingleLine = true
         }
         iconView.addView(number)
@@ -632,9 +636,9 @@ object StatusBarFpsHook {
             ?: (iconView as? TextView) ?: return
 
         val res = mContext.resources
-        val styleId = res.getIdentifier(STYLE_NETWORK_SPEED_NUMBER, "style", PKG_SYSTEMUI)
+        val styleId = res.getIdentifier(STYLE_CLOCK, "style", PKG_SYSTEMUI)
             .takeIf { it != 0 }
-            ?: res.getIdentifier(STYLE_CLOCK, "style", PKG_SYSTEMUI)
+            ?: res.getIdentifier(STYLE_NETWORK_SPEED_NUMBER, "style", PKG_SYSTEMUI)
         if (styleId != 0) {
             iconTextView.setTextAppearance(styleId)
         }
@@ -642,15 +646,19 @@ object StatusBarFpsHook {
 
         iconTextView.typeface = resolveStatusBarTypeface()
         iconTextView.isSingleLine = true
+        iconTextView.includeFontPadding = false
         iconTextView.textSize = statusBarFontSize
 
         val density = res.displayMetrics?.density ?: 2.75f
         val leftMarginPx = (statusBarMarginLeft * density).toInt()
         val rightMarginPx = (statusBarMarginRight * density).toInt()
-        val topMarginPx = if (statusBarVerticalOffset != 0) (statusBarVerticalOffset * density).toInt() else 0
 
-        iconTextView.setPaddingRelative(leftMarginPx, topMarginPx, rightMarginPx, 0)
-        iconTextView.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        // Override stock NetworkSpeedView.updateResources() negative translationY (which shifts top line upward for 2-line speed)
+        iconTextView.translationX = 0f
+        iconTextView.translationY = statusBarVerticalOffset * density
+        iconTextView.setPaddingRelative(leftMarginPx, 0, rightMarginPx, 0)
+        iconTextView.gravity = Gravity.CENTER
+        (iconView as? LinearLayout)?.gravity = Gravity.CENTER_VERTICAL
     }
 
     // --- Left Side Container Hook ---
