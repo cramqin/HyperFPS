@@ -103,9 +103,13 @@ object StatusBarFpsHook {
     @Volatile private var statusBarLayout = StatusBarMetrics.DEFAULT_LAYOUT
     @Volatile private var statusBarDualFontSize = 8f
     @Volatile private var lastMetricValues: Map<String, String> = emptyMap()
+    private val lastOverlayMetricSyncTimes = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private const val TAG_COL1 = "hyperfps_col1"
     private const val TAG_COL2 = "hyperfps_col2"
     private const val COLUMN_GAP_DP = 4f
+    @Volatile private var cachedMiBoldTf: Typeface? = null
+    @Volatile private var cachedMiNormalTf: Typeface? = null
+    @Volatile private var miTfChecked = false
 
     private var workerThread: HandlerThread? = null
     private var workerHandler: Handler? = null
@@ -115,7 +119,35 @@ object StatusBarFpsHook {
 
     private val FRAMES_RE = Regex("""totalFrames\s*=\s*(\d+)""")
 
+    private fun resolveMiStatusBarTypeface(bold: Boolean): Typeface? {
+        if (!miTfChecked) {
+            miTfChecked = true
+            val candidates = listOf(
+                "/system/fonts/MiSansVF.ttf",
+                "/system/fonts/MiLanProVF.ttf",
+                "/product/fonts/MiSansVF.ttf"
+            )
+            val fontFile = candidates.firstOrNull { java.io.File(it).exists() }
+            if (fontFile != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                cachedMiBoldTf = runCatching {
+                    Typeface.Builder(fontFile).setFontVariationSettings("'wght' 650").build()
+                }.getOrNull()
+                cachedMiNormalTf = runCatching {
+                    Typeface.Builder(fontFile).setFontVariationSettings("'wght' 500").build()
+                }.getOrNull()
+            }
+            if (cachedMiBoldTf == null) {
+                cachedMiBoldTf = runCatching { Typeface.create("mipro-bold", Typeface.BOLD) }.getOrNull()
+            }
+            if (cachedMiNormalTf == null) {
+                cachedMiNormalTf = runCatching { Typeface.create("mipro-medium", Typeface.NORMAL) }.getOrNull()
+            }
+        }
+        return if (bold) cachedMiBoldTf else cachedMiNormalTf
+    }
+
     private fun resolveStatusBarTypeface(): Typeface {
+        val weight = if (statusBarBold) 700 else 400
         if (statusBarCustomFontPath.isNotBlank()) {
             if (statusBarCustomFontPath != lastCustomFontPath) {
                 lastCustomFontPath = statusBarCustomFontPath
@@ -128,19 +160,30 @@ object StatusBarFpsHook {
             }
             val custom = cachedCustomTypeface
             if (custom != null) {
-                val style = if (statusBarBold) Typeface.BOLD else Typeface.NORMAL
-                return Typeface.create(custom, style)
+                return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    Typeface.create(custom, weight, false)
+                } else {
+                    Typeface.create(custom, if (statusBarBold) Typeface.BOLD else Typeface.NORMAL)
+                }
             }
         }
 
-        val base = when (statusBarFont.lowercase()) {
+        val fontKey = statusBarFont.lowercase()
+        if (fontKey == "default") {
+            resolveMiStatusBarTypeface(statusBarBold)?.let { return it }
+        }
+
+        val base = when (fontKey) {
             "mono", "monospace" -> Typeface.MONOSPACE
             "sans", "sans-serif" -> Typeface.SANS_SERIF
             "serif" -> Typeface.SERIF
             else -> Typeface.DEFAULT
         }
-        val style = if (statusBarBold) Typeface.BOLD else Typeface.NORMAL
-        return Typeface.create(base, style)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Typeface.create(base, weight, false)
+        } else {
+            Typeface.create(base, if (statusBarBold) Typeface.BOLD else Typeface.NORMAL)
+        }
     }
 
     fun init(module: XposedModule, classLoader: ClassLoader) {
@@ -358,7 +401,20 @@ object StatusBarFpsHook {
                     ACTION_FPS_UPDATE -> {
                         val fps = intent.getStringExtra("fps")
                         if (!fps.isNullOrEmpty()) {
-                            lastOverlaySyncTime = SystemClock.elapsedRealtime()
+                            val syncNow = SystemClock.elapsedRealtime()
+                            lastOverlaySyncTime = syncNow
+                            val merged = HashMap(lastMetricValues)
+                            var anyMetric = false
+                            for (id in StatusBarMetrics.ALL_IDS) {
+                                if (id == "fps") continue
+                                val v = intent.getStringExtra("metric_$id")
+                                if (!v.isNullOrEmpty()) {
+                                    merged[id] = v
+                                    lastOverlayMetricSyncTimes[id] = syncNow
+                                    anyMetric = true
+                                }
+                            }
+                            if (anyMetric) lastMetricValues = merged
                             if (isEnabled) {
                                 mainHandler.post { updateFpsText(fps) }
                             }
@@ -1264,11 +1320,16 @@ object StatusBarFpsHook {
 
                 val cols = StatusBarMetrics.parseLayout(statusBarLayout)
                 val allMetrics = cols.flatten().toSet()
-                val nonFpsMetrics = allMetrics - "fps"
+                val nonFpsMetrics = (allMetrics - "fps").filter { id ->
+                    now - (lastOverlayMetricSyncTimes[id] ?: 0L) >= 3000L
+                }.toSet()
                 var updatedAny = false
 
                 if (nonFpsMetrics.isNotEmpty()) {
-                    lastMetricValues = StatusBarMetrics.sample(nonFpsMetrics)
+                    val fresh = StatusBarMetrics.sample(nonFpsMetrics)
+                    val merged = HashMap(lastMetricValues)
+                    merged.putAll(fresh)
+                    lastMetricValues = merged
                     updatedAny = true
                 }
 

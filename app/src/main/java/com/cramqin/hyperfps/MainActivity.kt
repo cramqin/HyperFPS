@@ -2127,6 +2127,7 @@ class MainActivity : Activity() {
             "watts" to "Watts",
             "cpu_temp" to "CPU Temp",
             "gpu_temp" to "GPU Temp",
+            "skin_temp" to "Shell / Skin Temp",
             "cpu_usage" to "CPU Usage & Hz",
             "gpu_usage" to "GPU Usage & Hz",
             "ram_used" to "RAM Used",
@@ -2359,6 +2360,7 @@ class MainActivity : Activity() {
         "watts" -> "⚡ 2.45W"
         "cpu_temp" -> "⚙️🌡️ 52°C"
         "gpu_temp" -> "🎮🌡️ 48°C"
+        "skin_temp" -> "📱🌡️ 37.4°C"
         "cpu_usage" -> "⚙️ 24% 2.4G"
         "gpu_usage" -> "🎮 37% 320M"
         "ram_used" -> "💾 7.5G"

@@ -100,6 +100,7 @@ class FpsService : Service() {
             MetricSpec("watts", "overlay_metric_watts", true, "overlay_watts_color", "#FFFFFF", "⚡ --W"),
             MetricSpec("cpu_temp", "overlay_metric_cpu_temp", false, "overlay_cpu_temp_color", "#FFAB40", "⚙️🌡️ --°C"),
             MetricSpec("gpu_temp", "overlay_metric_gpu_temp", false, "overlay_gpu_temp_color", "#FF5252", "🎮🌡️ --°C"),
+            MetricSpec("skin_temp", "overlay_metric_skin_temp", false, "overlay_skin_temp_color", "#FF80AB", "📱🌡️ --°C"),
             MetricSpec("cpu_usage", "overlay_metric_cpu_usage", false, "overlay_cpu_usage_color", "#40C4FF", "⚙️ --%"),
             MetricSpec("gpu_usage", "overlay_metric_gpu_usage", false, "overlay_gpu_usage_color", "#B388FF", "🎮 --%"),
             MetricSpec("ram_used", "overlay_metric_ram_used", false, "overlay_ram_used_color", "#FFD740", "💾 --G"),
@@ -166,7 +167,8 @@ class FpsService : Service() {
             val pairedPrefixes = listOf(
                 "🔋" to "🌡️",
                 "⚙️" to "🌡️",
-                "🎮" to "🌡️"
+                "🎮" to "🌡️",
+                "📱" to "🌡️"
             )
             for ((icon1, icon2) in pairedPrefixes) {
                 val prefix = "$icon1$icon2"
@@ -212,6 +214,7 @@ class FpsService : Service() {
     // Cached CPU thermal zones discovered lazily
     private var cachedCpuThermalPaths: List<String>? = null
     private var cachedGpuThermalPaths: List<String>? = null
+    private var cachedSkinThermalPaths: List<String>? = null
     private var prevCpuTotal = -1L
     private var prevCpuIdle = -1L
 
@@ -603,10 +606,11 @@ class FpsService : Service() {
     }
 
     private fun discoverThermalZones(sh: (String) -> List<String>) {
-        if (cachedCpuThermalPaths != null && cachedGpuThermalPaths != null) return
+        if (cachedCpuThermalPaths != null && cachedGpuThermalPaths != null && cachedSkinThermalPaths != null) return
         val lines = sh("for z in /sys/class/thermal/thermal_zone*; do echo \"\$z|\$(cat \$z/type 2>/dev/null)\"; done")
         val cpuList = mutableListOf<String>()
         val gpuList = mutableListOf<String>()
+        val skinList = mutableListOf<String>()
         for (line in lines) {
             val idx = line.indexOf('|')
             if (idx <= 0) continue
@@ -620,9 +624,13 @@ class FpsService : Service() {
             if (type.startsWith("gpuss-") || type == "gpu_therm") {
                 gpuList.add("$path/temp")
             }
+            if (type.contains("skin") || type == "quiet_therm") {
+                skinList.add("$path/temp")
+            }
         }
-        cachedCpuThermalPaths = cpuList.take(8)
-        cachedGpuThermalPaths = gpuList.take(4)
+        cachedCpuThermalPaths = cpuList
+        cachedGpuThermalPaths = gpuList
+        cachedSkinThermalPaths = skinList
     }
 
     private fun sampleExpandedMetrics(sh: (String) -> List<String>): Map<String, String> {
@@ -632,6 +640,7 @@ class FpsService : Service() {
         val needWatts = enabledMetrics["watts"] == true
         val needCpuTemp = enabledMetrics["cpu_temp"] == true
         val needGpuTemp = enabledMetrics["gpu_temp"] == true
+        val needSkinTemp = enabledMetrics["skin_temp"] == true
         val needCpuUsage = enabledMetrics["cpu_usage"] == true
         val needGpuUsage = enabledMetrics["gpu_usage"] == true
         val needRamUsed = enabledMetrics["ram_used"] == true
@@ -663,24 +672,52 @@ class FpsService : Service() {
             result["cpu_temp"] = if (maxTemp > 0f) String.format(Locale.US, "⚙️🌡️ %.0f°C", maxTemp) else "⚙️🌡️ --°C"
         }
 
-        // 3. GPU Temp
+        // 3. GPU Temp (matches StatusBarMetrics: gpuss-* thermal zones first, fallback to kgsl)
         if (needGpuTemp) {
             var gpuC = -1f
-            val kgslTemp = sh("cat /sys/class/kgsl/kgsl-3d0/temp 2>/dev/null").firstOrNull()?.trim()?.toFloatOrNull()
-            if (kgslTemp != null) {
-                gpuC = if (kgslTemp > 1000f) kgslTemp / 1000f else kgslTemp
-            } else {
+            discoverThermalZones(sh)
+            val paths = cachedGpuThermalPaths.orEmpty()
+            if (paths.isNotEmpty()) {
+                for (line in sh("cat ${paths.joinToString(" ")} 2>/dev/null")) {
+                    val v = line.trim().toFloatOrNull() ?: continue
+                    val c = if (v > 1000f) v / 1000f else v
+                    if (c in 10f..120f && c > gpuC) gpuC = c
+                }
+            }
+            if (gpuC <= 0f) {
+                val kgslTemp = sh("cat /sys/class/kgsl/kgsl-3d0/temp 2>/dev/null").firstOrNull()?.trim()?.toFloatOrNull()
+                if (kgslTemp != null) {
+                    gpuC = if (kgslTemp > 1000f) kgslTemp / 1000f else kgslTemp
+                }
+            }
+            result["gpu_temp"] = if (gpuC > 0f) String.format(Locale.US, "🎮🌡️ %.0f°C", gpuC) else "🎮🌡️ --°C"
+        }
+
+        // 3b. Shell / Skin Temp (matches StatusBarMetrics: board_sensor_temp, fallback to skin/quiet_therm)
+        if (needSkinTemp) {
+            var skinC = -1f
+            val boardRaw = sh("cat /sys/class/thermal/thermal_message/board_sensor_temp 2>/dev/null")
+                .firstOrNull()?.trim()?.toFloatOrNull()
+            if (boardRaw != null) {
+                val c = when {
+                    Math.abs(boardRaw) >= 1000f -> boardRaw / 1000f
+                    Math.abs(boardRaw) >= 200f -> boardRaw / 10f
+                    else -> boardRaw
+                }
+                if (c in -30f..150f) skinC = c
+            }
+            if (skinC <= 0f) {
                 discoverThermalZones(sh)
-                val paths = cachedGpuThermalPaths.orEmpty()
+                val paths = cachedSkinThermalPaths.orEmpty()
                 if (paths.isNotEmpty()) {
                     for (line in sh("cat ${paths.joinToString(" ")} 2>/dev/null")) {
                         val v = line.trim().toFloatOrNull() ?: continue
                         val c = if (v > 1000f) v / 1000f else v
-                        if (c in 10f..120f && c > gpuC) gpuC = c
+                        if (c in -30f..150f && c > skinC) skinC = c
                     }
                 }
             }
-            result["gpu_temp"] = if (gpuC > 0f) String.format(Locale.US, "🎮🌡️ %.0f°C", gpuC) else "🎮🌡️ --°C"
+            result["skin_temp"] = if (skinC > 0f) String.format(Locale.US, "📱🌡️ %.1f°C", skinC) else "📱🌡️ --°C"
         }
 
         // 4. CPU Usage % & Peak Freq
@@ -1130,8 +1167,10 @@ class FpsService : Service() {
                     }
 
                     // Only sample enabled expanded metrics when expanded (0 I/O when collapsed)
+                    var sampledExpanded: Map<String, String>? = null
                     if (expandMode != MODE_COLLAPSED) {
                         val sampled = sampleExpandedMetrics(::sh)
+                        sampledExpanded = sampled
                         val changed = HashMap<String, CharSequence>()
                         for ((id, text) in sampled) {
                             if (lastMetricTexts[id] != text) {
@@ -1161,6 +1200,12 @@ class FpsService : Service() {
                         val syncIntent = Intent(ACTION_FPS_UPDATE).apply {
                             setPackage("com.android.systemui")
                             putExtra("fps", fpsStr)
+                            sampledExpanded?.forEach { (id, formatted) ->
+                                if (id in listOf("bat_temp", "watts", "cpu_temp", "gpu_temp", "skin_temp", "ram_free", "ram_used")) {
+                                    val plain = formatted.substringAfter(' ').trim()
+                                    if (plain.isNotEmpty()) putExtra("metric_$id", plain)
+                                }
+                            }
                         }
                         sendBroadcast(syncIntent)
 
