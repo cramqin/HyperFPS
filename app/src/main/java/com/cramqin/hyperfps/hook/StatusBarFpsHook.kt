@@ -100,6 +100,12 @@ object StatusBarFpsHook {
     @Volatile private var cachedCustomTypeface: Typeface? = null
     @Volatile private var lastCustomFontPath: String? = null
     @Volatile private var lastFpsText = "0"
+    @Volatile private var statusBarLayout = StatusBarMetrics.DEFAULT_LAYOUT
+    @Volatile private var statusBarDualFontSize = 8f
+    @Volatile private var lastMetricValues: Map<String, String> = emptyMap()
+    private const val TAG_COL1 = "hyperfps_col1"
+    private const val TAG_COL2 = "hyperfps_col2"
+    private const val COLUMN_GAP_DP = 4f
 
     private var workerThread: HandlerThread? = null
     private var workerHandler: Handler? = null
@@ -210,7 +216,9 @@ object StatusBarFpsHook {
                 statusBarVerticalOffset = remotePrefs.getInt("statusbar_vertical_offset", statusBarVerticalOffset)
                 statusBarFont = remotePrefs.getString("statusbar_font", statusBarFont) ?: statusBarFont
                 statusBarCustomFontPath = remotePrefs.getString("statusbar_custom_font_path", statusBarCustomFontPath) ?: statusBarCustomFontPath
-                Log.i(TAG, "Merged remotePrefs: enabled=$isEnabled, pos=$currentPosition")
+                statusBarLayout = remotePrefs.getString("statusbar_layout", statusBarLayout) ?: statusBarLayout
+                statusBarDualFontSize = remotePrefs.getFloat("statusbar_dual_font_size", statusBarDualFontSize)
+                Log.i(TAG, "Merged remotePrefs: enabled=$isEnabled, pos=$currentPosition, layout=$statusBarLayout")
             }
         }
 
@@ -227,6 +235,8 @@ object StatusBarFpsHook {
         statusBarVerticalOffset = json.optInt("statusbar_vertical_offset", statusBarVerticalOffset)
         statusBarFont = json.optString("statusbar_font", statusBarFont)
         statusBarCustomFontPath = json.optString("statusbar_custom_font_path", statusBarCustomFontPath)
+        statusBarLayout = json.optString("statusbar_layout", statusBarLayout)
+        statusBarDualFontSize = json.optDouble("statusbar_dual_font_size", statusBarDualFontSize.toDouble()).toFloat()
     }
 
     private fun applyXmlConfig(xml: String) {
@@ -239,11 +249,17 @@ object StatusBarFpsHook {
         Regex("""<float name="statusbar_font_size" value="(.*?)" />""").find(xml)?.let {
             it.groupValues[1].toFloatOrNull()?.let { size -> statusBarFontSize = size }
         }
+        Regex("""<float name="statusbar_dual_font_size" value="(.*?)" />""").find(xml)?.let {
+            it.groupValues[1].toFloatOrNull()?.let { size -> statusBarDualFontSize = size }
+        }
         Regex("""<boolean name="statusbar_bold" value="(\w+)" />""").find(xml)?.let {
             statusBarBold = it.groupValues[1].toBoolean()
         }
         Regex("""<string name="statusbar_font">(.*?)</string>""").find(xml)?.let {
             statusBarFont = it.groupValues[1]
+        }
+        Regex("""<string name="statusbar_layout">(.*?)</string>""").find(xml)?.let {
+            statusBarLayout = it.groupValues[1]
         }
     }
 
@@ -325,6 +341,8 @@ object StatusBarFpsHook {
                         statusBarVerticalOffset = intent.getIntExtra("vertical_offset", statusBarVerticalOffset)
                         statusBarFont = intent.getStringExtra("font") ?: statusBarFont
                         statusBarCustomFontPath = intent.getStringExtra("custom_font_path") ?: statusBarCustomFontPath
+                        statusBarLayout = intent.getStringExtra("layout") ?: statusBarLayout
+                        statusBarDualFontSize = intent.getFloatExtra("dual_font_size", statusBarDualFontSize)
                         if (isEnabled && !prevEnabled) {
                             lastTimestatsEnableTime = 0L
                         }
@@ -333,7 +351,7 @@ object StatusBarFpsHook {
                         } else {
                             pauseSamplingWorker()
                         }
-                        Log.i(TAG, "Config updated: enabled=$isEnabled, pos=$currentPosition, size=$statusBarFontSize, bold=$statusBarBold")
+                        Log.i(TAG, "Config updated: enabled=$isEnabled, pos=$currentPosition, size=$statusBarFontSize, dual=$statusBarDualFontSize, layout=$statusBarLayout")
                         applyStyleAndLayout()
                         updateVisibilities()
                     }
@@ -393,8 +411,13 @@ object StatusBarFpsHook {
                 if (nsView != null && isCustomFpsIcon(nsView)) {
                     val state = chain.args[0] as? Int ?: 0
                     val visible = state != 2
-                    val number = getField(nsView, FIELD_NETWORK_SPEED_NUMBER_TEXT) as? TextView ?: (nsView as? TextView)
-                    number?.visibility = if (visible) View.VISIBLE else View.GONE
+                    val cols = StatusBarMetrics.parseLayout(statusBarLayout)
+                    val col1 = nsView.findViewWithTag<TextView>(TAG_COL1)
+                        ?: (getField(nsView, FIELD_NETWORK_SPEED_NUMBER_TEXT) as? TextView)
+                        ?: (nsView as? TextView)
+                    val col2 = nsView.findViewWithTag<TextView>(TAG_COL2)
+                    col1?.visibility = if (visible) View.VISIBLE else View.GONE
+                    col2?.visibility = if (visible && cols.size >= 2) View.VISIBLE else View.GONE
                     null
                 } else {
                     chain.proceed()
@@ -628,19 +651,34 @@ object StatusBarFpsHook {
         iconView.tag = TAG_RIGHT
         iconView.setTag(TAG_FPS_ICON_KEY, ICON_TYPE)
         iconView.layoutParams = lp
-        (iconView as? LinearLayout)?.gravity = Gravity.CENTER_VERTICAL
+        (iconView as? LinearLayout)?.let {
+            it.orientation = LinearLayout.HORIZONTAL
+            it.gravity = Gravity.CENTER_VERTICAL
+        }
 
-        val number = TextView(mContext).apply {
-            tag = TAG_NETWORK_SPEED_NUMBER
+        val col1 = TextView(mContext).apply {
+            tag = TAG_COL1
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
                 gravity = Gravity.CENTER_VERTICAL
             }
             gravity = Gravity.CENTER
             includeFontPadding = false
-            isSingleLine = true
+            fontFeatureSettings = "tnum"
             text = lastFpsText
         }
-        iconView.addView(number)
+        iconView.addView(col1)
+
+        val col2 = TextView(mContext).apply {
+            tag = TAG_COL2
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            fontFeatureSettings = "tnum"
+            visibility = View.GONE
+        }
+        iconView.addView(col2)
 
         val unit = TextView(mContext).apply {
             tag = TAG_NETWORK_SPEED_UNIT
@@ -650,8 +688,8 @@ object StatusBarFpsHook {
         }
         iconView.addView(unit)
 
-        setField(iconView, FIELD_CONTAINER, number)
-        setField(iconView, FIELD_NETWORK_SPEED_NUMBER_TEXT, number)
+        setField(iconView, FIELD_CONTAINER, col1)
+        setField(iconView, FIELD_NETWORK_SPEED_NUMBER_TEXT, col1)
         setField(iconView, FIELD_NETWORK_SPEED_UNIT_TEXT, unit)
         setField(iconView, FIELD_VISIBLE_BY_CONTROLLER, true)
         setField(iconView, "mNetworkSpeedNumber", lastFpsText)
@@ -672,38 +710,89 @@ object StatusBarFpsHook {
         return iconView
     }
 
+    private fun resolveMetricValue(id: String): String {
+        if (id == "fps") return lastFpsText
+        return lastMetricValues[id] ?: when (id) {
+            "bat_temp", "cpu_temp", "gpu_temp", "skin_temp" -> "--°C"
+            "watts" -> "--W"
+            "ram_free", "ram_used" -> "--G"
+            else -> "--"
+        }
+    }
+
+    private fun formatColumnText(colIds: List<String>): String {
+        return colIds.joinToString("\n") { resolveMetricValue(it) }
+    }
+
+    private fun applyColumnsStyleAndText(container: View, applyTextAppearance: Boolean) {
+        val ctx = container.context ?: return
+        val res = ctx.resources
+        val density = res.displayMetrics?.density ?: 2.75f
+        val cols = StatusBarMetrics.parseLayout(statusBarLayout)
+        val tf = resolveStatusBarTypeface()
+        val leftMarginPx = (statusBarMarginLeft * density).toInt()
+        val rightMarginPx = (statusBarMarginRight * density).toInt()
+        val colGapPx = (COLUMN_GAP_DP * density).toInt()
+        val transY = statusBarVerticalOffset * density
+
+        (container as? LinearLayout)?.let {
+            it.orientation = LinearLayout.HORIZONTAL
+            it.gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val col1 = container.findViewWithTag<TextView>(TAG_COL1)
+            ?: (getField(container, FIELD_NETWORK_SPEED_NUMBER_TEXT) as? TextView)
+            ?: (container as? TextView)
+            ?: return
+        val col2 = container.findViewWithTag<TextView>(TAG_COL2)
+
+        val styleId = if (applyTextAppearance) {
+            res.getIdentifier(STYLE_CLOCK, "style", PKG_SYSTEMUI).takeIf { it != 0 }
+                ?: res.getIdentifier(STYLE_NETWORK_SPEED_NUMBER, "style", PKG_SYSTEMUI)
+        } else 0
+
+        fun styleCol(tv: TextView, colIds: List<String>, padStart: Int, padEnd: Int) {
+            if (styleId != 0) runCatching { tv.setTextAppearance(styleId) }
+            val twoLines = colIds.size >= 2
+            tv.typeface = tf
+            tv.includeFontPadding = false
+            tv.fontFeatureSettings = "tnum"
+            tv.isSingleLine = !twoLines
+            tv.maxLines = if (twoLines) 2 else 1
+            if (twoLines) {
+                tv.setLineSpacing(0f, 0.86f)
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, statusBarDualFontSize)
+            } else {
+                tv.setLineSpacing(0f, 1.0f)
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, statusBarFontSize)
+            }
+            tv.translationX = 0f
+            tv.translationY = transY
+            tv.gravity = Gravity.CENTER
+            tv.setPaddingRelative(padStart, 0, padEnd, 0)
+            tv.text = formatColumnText(colIds)
+        }
+
+        val hasCol2 = cols.size >= 2 && col2 != null
+        styleCol(col1, cols[0], leftMarginPx, if (hasCol2) 0 else rightMarginPx)
+        col1.visibility = View.VISIBLE
+        if (col2 != null) {
+            if (hasCol2) {
+                styleCol(col2, cols[1], colGapPx, rightMarginPx)
+                col2.visibility = View.VISIBLE
+            } else {
+                col2.visibility = View.GONE
+            }
+        }
+        syncColorWithClock(container)
+    }
+
     private fun initStatusbarFpsIcon(
         mContext: Context,
         lp: ViewGroup.LayoutParams,
         iconView: View
     ) {
-        val iconTextView = getField(iconView, FIELD_NETWORK_SPEED_NUMBER_TEXT) as? TextView
-            ?: (iconView as? TextView) ?: return
-
-        val res = mContext.resources
-        val styleId = res.getIdentifier(STYLE_CLOCK, "style", PKG_SYSTEMUI)
-            .takeIf { it != 0 }
-            ?: res.getIdentifier(STYLE_NETWORK_SPEED_NUMBER, "style", PKG_SYSTEMUI)
-        if (styleId != 0) {
-            iconTextView.setTextAppearance(styleId)
-        }
-        syncColorWithClock(iconView)
-
-        iconTextView.typeface = resolveStatusBarTypeface()
-        iconTextView.isSingleLine = true
-        iconTextView.includeFontPadding = false
-        iconTextView.textSize = statusBarFontSize
-
-        val density = res.displayMetrics?.density ?: 2.75f
-        val leftMarginPx = (statusBarMarginLeft * density).toInt()
-        val rightMarginPx = (statusBarMarginRight * density).toInt()
-
-        // Override stock NetworkSpeedView.updateResources() negative translationY (which shifts top line upward for 2-line speed)
-        iconTextView.translationX = 0f
-        iconTextView.translationY = statusBarVerticalOffset * density
-        iconTextView.setPaddingRelative(leftMarginPx, 0, rightMarginPx, 0)
-        iconTextView.gravity = Gravity.CENTER
-        (iconView as? LinearLayout)?.gravity = Gravity.CENTER_VERTICAL
+        applyColumnsStyleAndText(iconView, applyTextAppearance = true)
     }
 
     // --- Left Side Container Hook ---
@@ -824,25 +913,40 @@ object StatusBarFpsHook {
         updateVisibilities()
     }
 
-    private fun createFpsTextView(context: Context, lp: ViewGroup.LayoutParams): TextView {
-        val tv = TextView(context).apply {
+    private fun createFpsTextView(context: Context, lp: ViewGroup.LayoutParams): View {
+        val box = LinearLayout(context).apply {
             id = View.generateViewId()
             layoutParams = lp
-            gravity = Gravity.CENTER
-            isSingleLine = true
-            includeFontPadding = false
-            typeface = resolveStatusBarTypeface()
-            setTextColor(Color.WHITE)
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             alpha = 1.0f
+        }
+        val col1 = TextView(context).apply {
+            tag = TAG_COL1
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            fontFeatureSettings = "tnum"
+            setTextColor(Color.WHITE)
             text = lastFpsText
         }
-        val clockStyleId = context.resources.getIdentifier(STYLE_CLOCK, "style", PKG_SYSTEMUI)
-        if (clockStyleId != 0) {
-            runCatching { tv.setTextAppearance(clockStyleId) }
+        val col2 = TextView(context).apply {
+            tag = TAG_COL2
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            fontFeatureSettings = "tnum"
+            setTextColor(Color.WHITE)
+            visibility = View.GONE
         }
-        applyStyleToView(tv)
-        syncColorWithClock(tv)
-        return tv
+        box.addView(col1)
+        box.addView(col2)
+        applyColumnsStyleAndText(box, applyTextAppearance = true)
+        return box
     }
 
     private fun applyStyleAndLayout() {
@@ -856,24 +960,8 @@ object StatusBarFpsHook {
     }
 
     private fun applyStyleToView(view: View) {
-        val tv = view as? TextView ?: return
-        val density = tv.resources?.displayMetrics?.density ?: 2.75f
-        val leftPx = (statusBarMarginLeft * density).toInt()
-        val rightPx = (statusBarMarginRight * density).toInt()
-
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, statusBarFontSize)
-        tv.typeface = resolveStatusBarTypeface()
-        tv.translationY = statusBarVerticalOffset * density
-        tv.setPaddingRelative(leftPx, 0, rightPx, 0)
-
-        val lp = tv.layoutParams as? ViewGroup.MarginLayoutParams
-        if (lp != null && (lp.leftMargin != leftPx || lp.rightMargin != rightPx)) {
-            lp.leftMargin = leftPx
-            lp.rightMargin = rightPx
-            tv.layoutParams = lp
-        }
-        syncColorWithClock(tv)
-        tv.requestLayout()
+        applyColumnsStyleAndText(view, applyTextAppearance = false)
+        view.requestLayout()
     }
 
     private fun setupClockColorSync(module: XposedModule, classLoader: ClassLoader) {
@@ -983,21 +1071,27 @@ object StatusBarFpsHook {
     }
 
     private fun syncColorWithClock(view: View, clockView: TextView? = null) {
-        val number = getField(view, FIELD_NETWORK_SPEED_NUMBER_TEXT) as? TextView
+        val col1 = view.findViewWithTag<TextView>(TAG_COL1)
+            ?: (getField(view, FIELD_NETWORK_SPEED_NUMBER_TEXT) as? TextView)
             ?: (view as? TextView) ?: return
-
-        number.typeface = resolveStatusBarTypeface()
+        val col2 = view.findViewWithTag<TextView>(TAG_COL2)
+        val tf = resolveStatusBarTypeface()
+        col1.typeface = tf
+        col2?.typeface = tf
 
         val clock = clockView ?: findCachedClock(view)
         if (clock != null) {
             val colors = clock.textColors
             val curColor = clock.currentTextColor
             if (colors != null) {
-                number.setTextColor(colors)
+                col1.setTextColor(colors)
+                col2?.setTextColor(colors)
             } else if (curColor != 0) {
-                number.setTextColor(curColor)
+                col1.setTextColor(curColor)
+                col2?.setTextColor(curColor)
             } else {
-                number.setTextColor(Color.WHITE)
+                col1.setTextColor(Color.WHITE)
+                col2?.setTextColor(Color.WHITE)
             }
             // Only mirror clock.alpha for left-side views; right-side views are managed natively by IconManager
             // so left-side clock fades during heads-up notifications / HyperIsland won't blink right-side FPS.
@@ -1008,7 +1102,8 @@ object StatusBarFpsHook {
                 }
             }
         } else {
-            number.setTextColor(Color.WHITE)
+            col1.setTextColor(Color.WHITE)
+            col2?.setTextColor(Color.WHITE)
         }
     }
 
@@ -1043,8 +1138,7 @@ object StatusBarFpsHook {
                 v.visibility = if (showLeft) View.VISIBLE else View.GONE
                 if (showLeft) {
                     v.alpha = 1.0f
-                    (v as? TextView)?.text = lastFpsText
-                    syncColorWithClock(v)
+                    applyColumnsStyleAndText(v, applyTextAppearance = false)
                 }
             }
 
@@ -1059,37 +1153,71 @@ object StatusBarFpsHook {
         }
     }
 
-    private fun updateFpsText(fps: String) {
-        val safeFps = fps.trim().takeIf { it.isNotEmpty() && it != "null" && it != "--" } ?: "0"
-        lastFpsText = safeFps
+    private fun updateStatusBarDisplay() {
+        val cols = StatusBarMetrics.parseLayout(statusBarLayout)
+        val col1Text = formatColumnText(cols[0])
+        val col2Text = if (cols.size >= 2) formatColumnText(cols[1]) else null
+
         for (v in leftViews) {
-            (v as? TextView)?.text = safeFps
+            val c1 = v.findViewWithTag<TextView>(TAG_COL1) ?: (v as? TextView)
+            val c2 = v.findViewWithTag<TextView>(TAG_COL2)
+            c1?.text = col1Text
+            if (c2 != null) {
+                if (col2Text != null) {
+                    c2.text = col2Text
+                    if (c2.visibility != View.VISIBLE) c2.visibility = View.VISIBLE
+                } else if (c2.visibility != View.GONE) {
+                    c2.visibility = View.GONE
+                }
+            }
             syncColorWithClock(v)
         }
         for (v in rightViews) {
-            val number = getField(v, FIELD_NETWORK_SPEED_NUMBER_TEXT) as? TextView ?: (v as? TextView)
-            setField(v, "mNetworkSpeedNumber", safeFps)
-            if (number != null) {
-                number.text = safeFps
-                val dm = number.resources?.displayMetrics
+            val c1 = v.findViewWithTag<TextView>(TAG_COL1)
+                ?: (getField(v, FIELD_NETWORK_SPEED_NUMBER_TEXT) as? TextView)
+                ?: (v as? TextView)
+            val c2 = v.findViewWithTag<TextView>(TAG_COL2)
+            setField(v, "mNetworkSpeedNumber", col1Text)
+            if (c1 != null) {
+                c1.text = col1Text
+                val dm = c1.resources?.displayMetrics
                 if (dm != null) {
-                    val expectedPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, statusBarFontSize, dm)
-                    if (java.lang.Math.abs(number.textSize - expectedPx) > 0.5f) {
+                    val expectedSp = if (cols[0].size >= 2) statusBarDualFontSize else statusBarFontSize
+                    val expectedPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, expectedSp, dm)
+                    if (java.lang.Math.abs(c1.textSize - expectedPx) > 0.5f) {
                         val lp = v.layoutParams ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
                         initStatusbarFpsIcon(v.context, lp, v)
                     } else {
                         val expectedTransY = statusBarVerticalOffset * dm.density
-                        if (java.lang.Math.abs(number.translationY - expectedTransY) > 0.5f) {
-                            number.translationY = expectedTransY
+                        if (java.lang.Math.abs(c1.translationY - expectedTransY) > 0.5f) {
+                            c1.translationY = expectedTransY
+                            c2?.translationY = expectedTransY
                         }
                     }
+                }
+            }
+            if (c2 != null) {
+                if (col2Text != null) {
+                    c2.text = col2Text
+                    if (c2.visibility != View.VISIBLE) {
+                        val lp = v.layoutParams ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                        initStatusbarFpsIcon(v.context, lp, v)
+                    }
+                } else if (c2.visibility != View.GONE) {
+                    c2.visibility = View.GONE
                 }
             }
             syncColorWithClock(v)
         }
     }
 
-    // --- Autonomous SurfaceFlinger Timestats Polling Worker ---
+    private fun updateFpsText(fps: String) {
+        val safeFps = fps.trim().takeIf { it.isNotEmpty() && it != "null" && it != "--" } ?: "0"
+        lastFpsText = safeFps
+        updateStatusBarDisplay()
+    }
+
+    // --- Autonomous SurfaceFlinger Timestats & Metric Polling Worker ---
 
     private fun pauseSamplingWorker() {
         workerHandler?.removeMessages(MSG_WORKER_TICK)
@@ -1134,8 +1262,22 @@ object StatusBarFpsHook {
                     return STATUSBAR_POLL_INTERVAL_MS
                 }
 
-                // If overlay service is active and pushed an update recently (< 3.0s ago), rely on it
-                if (now - lastOverlaySyncTime < 3000L) {
+                val cols = StatusBarMetrics.parseLayout(statusBarLayout)
+                val allMetrics = cols.flatten().toSet()
+                val nonFpsMetrics = allMetrics - "fps"
+                var updatedAny = false
+
+                if (nonFpsMetrics.isNotEmpty()) {
+                    lastMetricValues = StatusBarMetrics.sample(nonFpsMetrics)
+                    updatedAny = true
+                }
+
+                // If overlay service is active and pushed an update recently (< 3.0s ago), rely on it for FPS
+                val needLocalFps = ("fps" in allMetrics) && (now - lastOverlaySyncTime >= 3000L)
+                if (!needLocalFps) {
+                    if (updatedAny) {
+                        mainHandler.post { updateStatusBarDisplay() }
+                    }
                     return STATUSBAR_POLL_INTERVAL_MS
                 }
 
@@ -1151,6 +1293,7 @@ object StatusBarFpsHook {
                                     val computedFps = (dFrames / dtSec).coerceIn(0.0, 360.0)
                                     val fpsStr = Math.round(computedFps).toInt().toString()
                                     mainHandler.post { updateFpsText(fpsStr) }
+                                    updatedAny = false
                                     // Only send IPC broadcast when MainActivity is actively in foreground
                                     if (isAppInForeground) {
                                         appContextRef?.get()?.let { ctx ->
@@ -1172,6 +1315,9 @@ object StatusBarFpsHook {
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "StatusBarFpsHook worker error", e)
+                }
+                if (updatedAny) {
+                    mainHandler.post { updateStatusBarDisplay() }
                 }
                 return STATUSBAR_POLL_INTERVAL_MS
             }

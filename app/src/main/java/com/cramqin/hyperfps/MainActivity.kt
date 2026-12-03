@@ -48,6 +48,8 @@ class MainActivity : Activity() {
         const val KEY_STATUSBAR_VERTICAL_OFFSET = "statusbar_vertical_offset"
         const val KEY_STATUSBAR_FONT = "statusbar_font"
         const val KEY_STATUSBAR_CUSTOM_FONT_PATH = "statusbar_custom_font_path"
+        const val KEY_STATUSBAR_LAYOUT = "statusbar_layout"
+        const val KEY_STATUSBAR_DUAL_FONT_SIZE = "statusbar_dual_font_size"
         const val ACTION_CONFIG_CHANGED = "com.cramqin.hyperfps.ACTION_CONFIG_CHANGED"
         const val ACTION_PING = "com.cramqin.hyperfps.ACTION_PING"
         const val ACTION_PONG = "com.cramqin.hyperfps.ACTION_PONG"
@@ -74,12 +76,18 @@ class MainActivity : Activity() {
     // Status Bar Card Views
     private lateinit var statusBarToggleBtn: Button
     private lateinit var statusBarWarningView: TextView
-    private lateinit var statusBarPreviewLeftView: TextView
-    private lateinit var statusBarPreviewRightView: TextView
+    private lateinit var statusBarPreviewLeftBox: LinearLayout
+    private lateinit var statusBarPreviewLeftCol1: TextView
+    private lateinit var statusBarPreviewLeftCol2: TextView
+    private lateinit var statusBarPreviewRightBox: LinearLayout
+    private lateinit var statusBarPreviewRightCol1: TextView
+    private lateinit var statusBarPreviewRightCol2: TextView
+    private lateinit var sbColumnEditorContainer: LinearLayout
     private lateinit var posLeftBtn: TextView
     private lateinit var posRightBtn: TextView
 
     private lateinit var fontSizeValView: TextView
+    private lateinit var dualFontSizeValView: TextView
     private lateinit var boldToggleBtn: TextView
     private lateinit var marginLeftValView: TextView
     private lateinit var marginRightValView: TextView
@@ -88,12 +96,15 @@ class MainActivity : Activity() {
     private var isStatusBarEnabled = false
     private var statusBarPosition = "right"
     private var statusBarFontSize = 11f
+    private var statusBarDualFontSize = 8f
     private var statusBarBold = true
     private var statusBarMarginLeft = 2
     private var statusBarMarginRight = 3
     private var statusBarVerticalOffset = 0
     private var statusBarFont = "default"
     private var statusBarCustomFontPath = ""
+    private var statusBarColumns: MutableList<MutableList<String>> = mutableListOf(mutableListOf("fps"))
+    private var selectedSbColumn = 0
     private val statusBarFontButtons = mutableMapOf<String, TextView>()
 
     // Capability & In-App Polling State
@@ -120,7 +131,9 @@ class MainActivity : Activity() {
     private var overlayPadding = "normal"
     private var overlayMaxPerRow = FpsService.DEFAULT_MAX_PER_ROW
 
-    private lateinit var overlayPreviewView: TextView
+    private lateinit var overlayPreviewBox: LinearLayout
+    private lateinit var overlayPreviewModeLabel: TextView
+    private var overlayPreviewMode = 1 // 0 = Collapsed, 1 = Horizontal, 2 = Vertical
     private lateinit var overlayFontSizeValView: TextView
     private lateinit var overlayBoldToggleBtn: TextView
     private val overlayFontButtons = mutableMapOf<String, TextView>()
@@ -163,6 +176,11 @@ class MainActivity : Activity() {
         statusBarVerticalOffset = prefs.getInt(KEY_STATUSBAR_VERTICAL_OFFSET, 0)
         statusBarFont = prefs.getString(KEY_STATUSBAR_FONT, "default") ?: "default"
         statusBarCustomFontPath = prefs.getString(KEY_STATUSBAR_CUSTOM_FONT_PATH, "") ?: ""
+        statusBarDualFontSize = prefs.getFloat(KEY_STATUSBAR_DUAL_FONT_SIZE, 8f)
+        statusBarColumns = com.cramqin.hyperfps.hook.StatusBarMetrics
+            .parseLayout(prefs.getString(KEY_STATUSBAR_LAYOUT, com.cramqin.hyperfps.hook.StatusBarMetrics.DEFAULT_LAYOUT))
+            .map { it.toMutableList() }
+            .toMutableList()
 
         syncConfigFile()
 
@@ -175,12 +193,14 @@ class MainActivity : Activity() {
                         putBoolean(KEY_STATUSBAR_ENABLED, isStatusBarEnabled)
                         putString(KEY_STATUSBAR_POSITION, statusBarPosition)
                         putFloat(KEY_STATUSBAR_FONT_SIZE, statusBarFontSize)
+                        putFloat(KEY_STATUSBAR_DUAL_FONT_SIZE, statusBarDualFontSize)
                         putBoolean(KEY_STATUSBAR_BOLD, statusBarBold)
                         putInt(KEY_STATUSBAR_MARGIN_LEFT, statusBarMarginLeft)
                         putInt(KEY_STATUSBAR_MARGIN_RIGHT, statusBarMarginRight)
                         putInt(KEY_STATUSBAR_VERTICAL_OFFSET, statusBarVerticalOffset)
                         putString(KEY_STATUSBAR_FONT, statusBarFont)
                         putString(KEY_STATUSBAR_CUSTOM_FONT_PATH, statusBarCustomFontPath)
+                        putString(KEY_STATUSBAR_LAYOUT, com.cramqin.hyperfps.hook.StatusBarMetrics.serializeLayout(statusBarColumns))
                     }.apply()
                 }
                 override fun onServiceDied(service: io.github.libxposed.service.XposedService) {
@@ -623,18 +643,47 @@ class MainActivity : Activity() {
         }
         sbPreviewStrip.addView(simClock)
 
-        statusBarPreviewLeftView = TextView(this).apply {
-            text = "120"
-            setTextColor(Color.WHITE)
-            isSingleLine = true
-            includeFontPadding = false
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
+        fun createPreviewBox(): Triple<LinearLayout, TextView, TextView> {
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+            val c1 = TextView(this).apply {
+                text = "120"
+                setTextColor(Color.WHITE)
+                includeFontPadding = false
+                fontFeatureSettings = "tnum"
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+            val c2 = TextView(this).apply {
+                setTextColor(Color.WHITE)
+                includeFontPadding = false
+                fontFeatureSettings = "tnum"
+                gravity = Gravity.CENTER
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+            box.addView(c1)
+            box.addView(c2)
+            return Triple(box, c1, c2)
         }
-        sbPreviewStrip.addView(statusBarPreviewLeftView)
+
+        val (leftBox, leftC1, leftC2) = createPreviewBox()
+        statusBarPreviewLeftBox = leftBox
+        statusBarPreviewLeftCol1 = leftC1
+        statusBarPreviewLeftCol2 = leftC2
+        sbPreviewStrip.addView(statusBarPreviewLeftBox)
 
         val simNotifs = TextView(this).apply {
             text = " ● ●"
@@ -648,18 +697,11 @@ class MainActivity : Activity() {
         }
         sbPreviewStrip.addView(sbSpacer)
 
-        statusBarPreviewRightView = TextView(this).apply {
-            text = "120"
-            setTextColor(Color.WHITE)
-            isSingleLine = true
-            includeFontPadding = false
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-        sbPreviewStrip.addView(statusBarPreviewRightView)
+        val (rightBox, rightC1, rightC2) = createPreviewBox()
+        statusBarPreviewRightBox = rightBox
+        statusBarPreviewRightCol1 = rightC1
+        statusBarPreviewRightCol2 = rightC2
+        sbPreviewStrip.addView(statusBarPreviewRightBox)
 
         val simIcons = TextView(this).apply {
             text = " 0.00 K/s  📶 🔋"
@@ -669,6 +711,35 @@ class MainActivity : Activity() {
         }
         sbPreviewStrip.addView(simIcons)
         card.addView(sbPreviewStrip)
+
+        // Status Bar Columns Editor (HyperDuo-style, max 2 columns, max 2 items/column)
+        val colEditorHeader = TextView(this).apply {
+            text = "STATUS BAR COLUMNS (MAX 2)"
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.08f
+            setTextColor(Color.parseColor("#8E8E93"))
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.topMargin = dp(14f)
+            lp.bottomMargin = dp(6f)
+            layoutParams = lp
+        }
+        card.addView(colEditorHeader)
+
+        sbColumnEditorContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBox(Color.parseColor("#141416"), 12f, Color.parseColor("#262629"), 1f)
+            setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        card.addView(sbColumnEditorContainer)
+        rebuildStatusBarColumnEditor()
 
         // Customization Section Header with Reset
         val customSectionHeader = LinearLayout(this).apply {
@@ -703,21 +774,27 @@ class MainActivity : Activity() {
             setPadding(dp(8f), dp(4f), dp(4f), dp(4f))
             setOnClickListener {
                 statusBarFontSize = 11f
+                statusBarDualFontSize = 8f
                 statusBarBold = true
                 statusBarMarginLeft = 1
                 statusBarMarginRight = 1
                 statusBarVerticalOffset = 0
                 statusBarFont = "default"
                 statusBarCustomFontPath = ""
+                statusBarColumns = mutableListOf(mutableListOf("fps"))
+                selectedSbColumn = 0
                 savePrefsAndWorldReadable {
                     putFloat(KEY_STATUSBAR_FONT_SIZE, statusBarFontSize)
+                    putFloat(KEY_STATUSBAR_DUAL_FONT_SIZE, statusBarDualFontSize)
                     putBoolean(KEY_STATUSBAR_BOLD, statusBarBold)
                     putInt(KEY_STATUSBAR_MARGIN_LEFT, statusBarMarginLeft)
                     putInt(KEY_STATUSBAR_MARGIN_RIGHT, statusBarMarginRight)
                     putInt(KEY_STATUSBAR_VERTICAL_OFFSET, statusBarVerticalOffset)
                     putString(KEY_STATUSBAR_FONT, statusBarFont)
                     putString(KEY_STATUSBAR_CUSTOM_FONT_PATH, statusBarCustomFontPath)
+                    putString(KEY_STATUSBAR_LAYOUT, com.cramqin.hyperfps.hook.StatusBarMetrics.DEFAULT_LAYOUT)
                 }
+                rebuildStatusBarColumnEditor()
                 refreshAppearanceUi()
                 dispatchStatusBarConfig()
             }
@@ -781,7 +858,7 @@ class MainActivity : Activity() {
         }
         customBox.addView(fontRow)
 
-        // 2. Font Size
+        // 2. Font Size (1-line columns)
         val (fontSizeRow, fontSizeVal) = buildStepperRow("Font Size", {
             if (statusBarFontSize > 8f) {
                 statusBarFontSize -= 1f
@@ -799,6 +876,25 @@ class MainActivity : Activity() {
         })
         fontSizeValView = fontSizeVal
         customBox.addView(fontSizeRow)
+
+        // 2b. 2-Line Font Size (stacked 2-row columns)
+        val (dualFontSizeRow, dualFontSizeVal) = buildStepperRow("2-Line Font Size", {
+            if (statusBarDualFontSize > 6f) {
+                statusBarDualFontSize -= 0.5f
+                savePrefsAndWorldReadable { putFloat(KEY_STATUSBAR_DUAL_FONT_SIZE, statusBarDualFontSize) }
+                refreshAppearanceUi()
+                dispatchStatusBarConfig()
+            }
+        }, {
+            if (statusBarDualFontSize < 14f) {
+                statusBarDualFontSize += 0.5f
+                savePrefsAndWorldReadable { putFloat(KEY_STATUSBAR_DUAL_FONT_SIZE, statusBarDualFontSize) }
+                refreshAppearanceUi()
+                dispatchStatusBarConfig()
+            }
+        })
+        dualFontSizeValView = dualFontSizeVal
+        customBox.addView(dualFontSizeRow)
 
         // 3. Bold Toggle
         val (boldRow, boldBtn) = buildBoldToggleRow()
@@ -978,10 +1074,261 @@ class MainActivity : Activity() {
         return Pair(row, btn)
     }
 
+    private fun sbMetricLabel(id: String): String = when (id) {
+        "fps" -> "FPS"
+        "bat_temp" -> "Battery Temp"
+        "watts" -> "Watts"
+        "ram_free" -> "RAM Free"
+        "ram_used" -> "RAM Used"
+        "cpu_temp" -> "CPU Temp"
+        "gpu_temp" -> "GPU Temp"
+        "skin_temp" -> "Shell / Skin Temp"
+        else -> id
+    }
+
+    private fun sbMetricSample(id: String): String = when (id) {
+        "fps" -> "120"
+        "bat_temp" -> "35.7°C"
+        "watts" -> "1.42W"
+        "ram_free" -> "3.3G"
+        "ram_used" -> "7.5G"
+        "cpu_temp" -> "52°C"
+        "gpu_temp" -> "48°C"
+        "skin_temp" -> "37.4°C"
+        else -> "--"
+    }
+
+    private fun saveStatusBarColumns() {
+        val cleaned = statusBarColumns.filter { it.isNotEmpty() }.take(com.cramqin.hyperfps.hook.StatusBarMetrics.MAX_COLUMNS)
+        statusBarColumns = if (cleaned.isEmpty()) {
+            mutableListOf(mutableListOf("fps"))
+        } else {
+            cleaned.map { it.toMutableList() }.toMutableList()
+        }
+        if (selectedSbColumn >= statusBarColumns.size) {
+            selectedSbColumn = (statusBarColumns.size - 1).coerceAtLeast(0)
+        }
+        val serialized = com.cramqin.hyperfps.hook.StatusBarMetrics.serializeLayout(statusBarColumns)
+        savePrefsAndWorldReadable {
+            putString(KEY_STATUSBAR_LAYOUT, serialized)
+        }
+        rebuildStatusBarColumnEditor()
+        refreshAppearanceUi()
+        dispatchStatusBarConfig()
+    }
+
+    private fun showAddStatusBarMetricDialog(targetColIndex: Int) {
+        val used = statusBarColumns.flatten().toSet()
+        val available = com.cramqin.hyperfps.hook.StatusBarMetrics.ALL_IDS.filter { it !in used }
+        if (available.isEmpty()) {
+            Toast.makeText(this, "All metrics are already added", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = available.map { "${sbMetricLabel(it)}  (${sbMetricSample(it)})" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Add to Column ${targetColIndex + 1}")
+            .setItems(labels) { _, which ->
+                val chosen = available[which]
+                if (targetColIndex >= statusBarColumns.size) {
+                    statusBarColumns.add(mutableListOf(chosen))
+                    selectedSbColumn = statusBarColumns.size - 1
+                } else if (statusBarColumns[targetColIndex].size < com.cramqin.hyperfps.hook.StatusBarMetrics.MAX_PER_COLUMN) {
+                    statusBarColumns[targetColIndex].add(chosen)
+                    selectedSbColumn = targetColIndex
+                }
+                saveStatusBarColumns()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    @SuppressLint("SetTextI18n")
+    private fun rebuildStatusBarColumnEditor() {
+        if (!::sbColumnEditorContainer.isInitialized) return
+        sbColumnEditorContainer.removeAllViews()
+
+        if (selectedSbColumn >= statusBarColumns.size) {
+            selectedSbColumn = (statusBarColumns.size - 1).coerceAtLeast(0)
+        }
+
+        // Tab bar: [ Column 1 ]  [ Column 2 / + Column 2 ]
+        val tabBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = roundedBox(Color.parseColor("#0E0E10"), 10f, Color.parseColor("#242428"), 1f)
+            setPadding(dp(3f), dp(3f), dp(3f), dp(3f))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(10f)
+            }
+        }
+
+        val hasCol2 = statusBarColumns.size >= 2
+        val col1Tab = TextView(this).apply {
+            text = "Column 1"
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setPadding(dp(8f), dp(7f), dp(8f), dp(7f))
+            val active = (selectedSbColumn == 0)
+            typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            setTextColor(if (active) Color.parseColor("#121212") else Color.parseColor("#AAAAAA"))
+            background = if (active) roundedBox(Color.parseColor("#00E676"), 8f) else null
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                selectedSbColumn = 0
+                rebuildStatusBarColumnEditor()
+            }
+        }
+        tabBar.addView(col1Tab)
+
+        val col2Tab = TextView(this).apply {
+            text = if (hasCol2) "Column 2" else "+ Column 2"
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setPadding(dp(8f), dp(7f), dp(8f), dp(7f))
+            val active = hasCol2 && (selectedSbColumn == 1)
+            typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            setTextColor(
+                when {
+                    active -> Color.parseColor("#121212")
+                    hasCol2 -> Color.parseColor("#AAAAAA")
+                    else -> Color.parseColor("#00E676")
+                }
+            )
+            background = if (active) roundedBox(Color.parseColor("#00E676"), 8f) else null
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                if (hasCol2) {
+                    selectedSbColumn = 1
+                    rebuildStatusBarColumnEditor()
+                } else {
+                    showAddStatusBarMetricDialog(1)
+                }
+            }
+        }
+        tabBar.addView(col2Tab)
+        sbColumnEditorContainer.addView(tabBar)
+
+        // Active column's metric rows
+        val activeCol = statusBarColumns[selectedSbColumn]
+        val totalMetrics = statusBarColumns.sumOf { it.size }
+
+        activeCol.forEachIndexed { idx, metricId ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = roundedBox(Color.parseColor("#1E1E22"), 10f, Color.parseColor("#2E2E32"), 1f)
+                setPadding(dp(10f), dp(8f), dp(8f), dp(8f))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(6f)
+                }
+            }
+
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val titleTv = TextView(this).apply {
+                text = sbMetricLabel(metricId)
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.WHITE)
+            }
+            val posHint = when {
+                activeCol.size == 1 -> "#1 · Centered · ${sbMetricSample(metricId)}"
+                idx == 0 -> "#1 · Top · ${sbMetricSample(metricId)}"
+                else -> "#2 · Bottom · ${sbMetricSample(metricId)}"
+            }
+            val subTv = TextView(this).apply {
+                text = posHint
+                textSize = 10f
+                setTextColor(Color.parseColor("#8E8E93"))
+            }
+            textCol.addView(titleTv)
+            textCol.addView(subTv)
+            row.addView(textCol)
+
+            if (activeCol.size == 2) {
+                val swapBtn = TextView(this).apply {
+                    text = if (idx == 0) "↓" else "↑"
+                    textSize = 13f
+                    typeface = Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.parseColor("#CCCCCC"))
+                    background = roundedBox(Color.parseColor("#2C2C2E"), 7f)
+                    setPadding(dp(9f), dp(4f), dp(9f), dp(4f))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(6f) }
+                    setOnClickListener {
+                        val tmp = activeCol[0]
+                        activeCol[0] = activeCol[1]
+                        activeCol[1] = tmp
+                        saveStatusBarColumns()
+                    }
+                }
+                row.addView(swapBtn)
+            }
+
+            val removeBtn = TextView(this).apply {
+                text = "✕"
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setTextColor(if (totalMetrics > 1) Color.parseColor("#FF6B6B") else Color.parseColor("#555555"))
+                background = roundedBox(Color.parseColor("#2C2C2E"), 7f)
+                setPadding(dp(9f), dp(4f), dp(9f), dp(4f))
+                setOnClickListener {
+                    if (totalMetrics <= 1) {
+                        Toast.makeText(this@MainActivity, "Keep at least 1 metric", Toast.LENGTH_SHORT).show()
+                    } else {
+                        activeCol.removeAt(idx)
+                        saveStatusBarColumns()
+                    }
+                }
+            }
+            row.addView(removeBtn)
+            sbColumnEditorContainer.addView(row)
+        }
+
+        // Add Metric button (when active column has < 2 items)
+        if (activeCol.size < com.cramqin.hyperfps.hook.StatusBarMetrics.MAX_PER_COLUMN) {
+            val addBtn = TextView(this).apply {
+                text = "+ Add metric"
+                textSize = 11f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor("#00E676"))
+                background = roundedBox(Color.parseColor("#1B2B22"), 9f, Color.parseColor("#2E5A40"), 1f)
+                setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(2f) }
+                setOnClickListener {
+                    showAddStatusBarMetricDialog(selectedSbColumn)
+                }
+            }
+            sbColumnEditorContainer.addView(addBtn)
+        }
+    }
+
     @SuppressLint("SetTextI18n")
     private fun refreshAppearanceUi() {
         if (!::fontSizeValView.isInitialized) return
         fontSizeValView.text = "%.0f sp".format(statusBarFontSize)
+        if (::dualFontSizeValView.isInitialized) {
+            dualFontSizeValView.text = if (statusBarDualFontSize % 1f == 0f) {
+                "%.0f sp".format(statusBarDualFontSize)
+            } else {
+                "%.1f sp".format(statusBarDualFontSize)
+            }
+        }
         if (statusBarBold) {
             boldToggleBtn.text = "BOLD"
             boldToggleBtn.background = roundedBox(Color.parseColor("#00E676"), 8f)
@@ -1028,10 +1375,11 @@ class MainActivity : Activity() {
             }
         }
 
-        if (::statusBarPreviewLeftView.isInitialized && ::statusBarPreviewRightView.isInitialized) {
+        if (::statusBarPreviewLeftBox.isInitialized && ::statusBarPreviewRightBox.isInitialized) {
             val density = resources.displayMetrics.density
             val leftPx = (statusBarMarginLeft * density).toInt()
             val rightPx = (statusBarMarginRight * density).toInt()
+            val colGapPx = (4f * density).toInt()
             val baseTypeface = if (statusBarFont == "custom" && statusBarCustomFontPath.isNotBlank()) {
                 runCatching {
                     val f = java.io.File(statusBarCustomFontPath)
@@ -1046,17 +1394,37 @@ class MainActivity : Activity() {
                 }
             }
             val resolvedTf = Typeface.create(baseTypeface, if (statusBarBold) Typeface.BOLD else Typeface.NORMAL)
-            val previewColor = Color.WHITE
+            val cols = statusBarColumns.ifEmpty { listOf(listOf("fps")) }
+            val hasCol2 = cols.size >= 2
 
-            listOf(statusBarPreviewLeftView, statusBarPreviewRightView).forEach { pv ->
-                pv.textSize = statusBarFontSize
-                pv.typeface = resolvedTf
-                pv.setTextColor(previewColor)
-                pv.translationY = statusBarVerticalOffset * density
-                pv.setPaddingRelative(leftPx, 0, rightPx, 0)
-                pv.alpha = if (isStatusBarEnabled) 1.0f else 0.45f
+            fun bindPreview(box: LinearLayout, c1: TextView, c2: TextView) {
+                box.alpha = if (isStatusBarEnabled) 1.0f else 0.45f
+                fun styleCol(tv: TextView, ids: List<String>, padS: Int, padE: Int) {
+                    val twoLines = ids.size >= 2
+                    tv.typeface = resolvedTf
+                    tv.setTextColor(Color.WHITE)
+                    tv.isSingleLine = !twoLines
+                    tv.maxLines = if (twoLines) 2 else 1
+                    tv.setLineSpacing(0f, if (twoLines) 0.86f else 1.0f)
+                    tv.textSize = if (twoLines) statusBarDualFontSize else statusBarFontSize
+                    tv.translationY = statusBarVerticalOffset * density
+                    tv.setPaddingRelative(padS, 0, padE, 0)
+                    tv.text = ids.joinToString("\n") { sbMetricSample(it) }
+                }
+                styleCol(c1, cols[0], leftPx, if (hasCol2) 0 else rightPx)
+                c1.visibility = View.VISIBLE
+                if (hasCol2) {
+                    styleCol(c2, cols[1], colGapPx, rightPx)
+                    c2.visibility = View.VISIBLE
+                } else {
+                    c2.visibility = View.GONE
+                }
             }
-            statusBarPreviewLeftView.visibility = if (statusBarPosition == "left") View.VISIBLE else View.GONE
+
+            bindPreview(statusBarPreviewLeftBox, statusBarPreviewLeftCol1, statusBarPreviewLeftCol2)
+            bindPreview(statusBarPreviewRightBox, statusBarPreviewRightCol1, statusBarPreviewRightCol2)
+            statusBarPreviewLeftBox.visibility = if (statusBarPosition == "left") View.VISIBLE else View.GONE
+            statusBarPreviewRightBox.visibility = if (statusBarPosition == "right") View.VISIBLE else View.GONE
         }
     }
 
@@ -1137,12 +1505,14 @@ class MainActivity : Activity() {
                 put("statusbar_enabled", isStatusBarEnabled)
                 put("statusbar_position", statusBarPosition)
                 put("statusbar_font_size", statusBarFontSize.toDouble())
+                put("statusbar_dual_font_size", statusBarDualFontSize.toDouble())
                 put("statusbar_bold", statusBarBold)
                 put("statusbar_margin_left", statusBarMarginLeft)
                 put("statusbar_margin_right", statusBarMarginRight)
                 put("statusbar_vertical_offset", statusBarVerticalOffset)
                 put("statusbar_font", statusBarFont)
                 put("statusbar_custom_font_path", statusBarCustomFontPath)
+                put("statusbar_layout", com.cramqin.hyperfps.hook.StatusBarMetrics.serializeLayout(statusBarColumns))
             }
 
             val dataDir = applicationInfo.dataDir
@@ -1207,12 +1577,14 @@ class MainActivity : Activity() {
             putExtra("position", statusBarPosition)
             putExtra("interval_ms", 2000L) // Fixed 2.0s polling rate for status bar
             putExtra("font_size", statusBarFontSize)
+            putExtra("dual_font_size", statusBarDualFontSize)
             putExtra("bold", statusBarBold)
             putExtra("margin_left", statusBarMarginLeft)
             putExtra("margin_right", statusBarMarginRight)
             putExtra("vertical_offset", statusBarVerticalOffset)
             putExtra("font", statusBarFont)
             putExtra("custom_font_path", statusBarCustomFontPath)
+            putExtra("layout", com.cramqin.hyperfps.hook.StatusBarMetrics.serializeLayout(statusBarColumns))
         }
         sendBroadcast(intent)
     }
@@ -1526,7 +1898,7 @@ class MainActivity : Activity() {
         headerRow.addView(resetBtn)
         card.addView(headerRow)
 
-        // Realistic Simulated App/Game Backdrop for Overlay Preview
+        // Realistic Simulated App/Game Backdrop for Overlay Preview (tap to cycle Collapsed / Horizontal / Vertical)
         val previewContainer = FrameLayout(this).apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
@@ -1535,13 +1907,33 @@ class MainActivity : Activity() {
                 cornerRadius = dp(14f).toFloat()
                 setStroke(dp(1f), Color.parseColor("#2E3B4E"))
             }
+            minimumHeight = dp(96f)
+            setPadding(dp(10f), dp(24f), dp(10f), dp(24f))
             val lp = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(88f)
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
             lp.bottomMargin = dp(14f)
             layoutParams = lp
+            setOnClickListener {
+                overlayPreviewMode = (overlayPreviewMode + 1) % 3
+                refreshOverlayAppearanceUi()
+            }
         }
+
+        overlayPreviewModeLabel = TextView(this).apply {
+            text = "TAP PREVIEW: HORIZONTAL"
+            textSize = 9f
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.06f
+            setTextColor(Color.parseColor("#99FFFFFF"))
+            val lp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.TOP or Gravity.START
+                setMargins(0, -dp(16f), 0, 0)
+            }
+            layoutParams = lp
+        }
+        previewContainer.addView(overlayPreviewModeLabel)
 
         val simWatermark = TextView(this).apply {
             text = "SIMULATED APP SCREEN"
@@ -1550,14 +1942,15 @@ class MainActivity : Activity() {
             setTextColor(Color.parseColor("#4DFFFFFF"))
             val lp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 gravity = Gravity.BOTTOM or Gravity.END
-                setMargins(0, 0, dp(10f), dp(6f))
+                setMargins(0, 0, 0, -dp(18f))
             }
             layoutParams = lp
         }
         previewContainer.addView(simWatermark)
 
-        overlayPreviewView = TextView(this).apply {
-            text = "120 fps"
+        overlayPreviewBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1565,7 +1958,7 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER
             }
         }
-        previewContainer.addView(overlayPreviewView)
+        previewContainer.addView(overlayPreviewBox)
         card.addView(previewContainer)
 
         val customBox = LinearLayout(this).apply {
@@ -1961,8 +2354,22 @@ class MainActivity : Activity() {
         return card
     }
 
+    private fun overlayPreviewSample(id: String): String = when (id) {
+        "bat_temp" -> "🔋🌡️ 35.7°C"
+        "watts" -> "⚡ 2.45W"
+        "cpu_temp" -> "⚙️🌡️ 52°C"
+        "gpu_temp" -> "🎮🌡️ 48°C"
+        "cpu_usage" -> "⚙️ 24% 2.4G"
+        "gpu_usage" -> "🎮 37% 320M"
+        "ram_used" -> "💾 7.5G"
+        "ram_free" -> "🆓 3.3G"
+        "swap_used" -> "🔄 2.3G"
+        "swap_free" -> "♻️ 9.7G"
+        else -> "--"
+    }
+
     private fun refreshOverlayAppearanceUi() {
-        if (!::overlayPreviewView.isInitialized) return
+        if (!::overlayPreviewBox.isInitialized) return
         val dm = resources.displayMetrics
         val dp = dm.density
 
@@ -1982,7 +2389,14 @@ class MainActivity : Activity() {
             }
         }
 
-        overlayPreviewView.textSize = overlayFontSize
+        if (::overlayPreviewModeLabel.isInitialized) {
+            overlayPreviewModeLabel.text = when (overlayPreviewMode) {
+                0 -> "TAP PREVIEW: COLLAPSED"
+                1 -> "TAP PREVIEW: HORIZONTAL"
+                else -> "TAP PREVIEW: VERTICAL"
+            }
+        }
+
         val baseTypeface = if (overlayFont == "custom" && overlayCustomFontPath.isNotBlank()) {
             runCatching {
                 val f = java.io.File(overlayCustomFontPath)
@@ -1996,9 +2410,25 @@ class MainActivity : Activity() {
                 else -> Typeface.MONOSPACE
             }
         }
-        overlayPreviewView.typeface = Typeface.create(baseTypeface, if (overlayBold) Typeface.BOLD else Typeface.NORMAL)
-        val textColor = runCatching { Color.parseColor(overlayColor) }.getOrDefault(Color.parseColor("#00E676"))
-        overlayPreviewView.setTextColor(textColor)
+        val tf = Typeface.create(baseTypeface, if (overlayBold) Typeface.BOLD else Typeface.NORMAL)
+        val fpsColor = runCatching { Color.parseColor(overlayColor) }.getOrDefault(Color.parseColor("#00E676"))
+        val isTransparent = (overlayBgStyle == "transparent")
+
+        val activeItems = ArrayList<Pair<String, Int>>()
+        activeItems.add("🎞️ 120" to fpsColor)
+        if (overlayPreviewMode != 0) {
+            for (spec in FpsService.METRIC_SPECS) {
+                if (overlayMetricEnabled[spec.id] ?: spec.defaultEnabled) {
+                    val cHex = overlayMetricColors[spec.id] ?: spec.defaultColor
+                    val col = runCatching { Color.parseColor(cHex) }.getOrDefault(Color.WHITE)
+                    activeItems.add(overlayPreviewSample(spec.id) to col)
+                }
+            }
+        }
+
+        val effectiveMax = if (overlayMaxPerRow <= 0) activeItems.size.coerceAtLeast(1) else overlayMaxPerRow
+        val isMultiRow = (overlayPreviewMode == 2 && activeItems.size > 1) ||
+            (overlayPreviewMode == 1 && activeItems.size > effectiveMax)
 
         val bgColor = when (overlayBgStyle) {
             "solid" -> 0xFF121212.toInt()
@@ -2008,30 +2438,92 @@ class MainActivity : Activity() {
         }
 
         val cornerRadius = when (overlayShape) {
-            "pill" -> 999f * dp
+            "pill" -> if (isMultiRow) 14f * dp else 999f * dp
             "soft" -> 4f * dp
             "rect" -> 0f
             else -> 8f * dp
         }
 
         val (padH, padV) = when (overlayPadding) {
-            "compact" -> Pair(6f, 2f)
-            "relaxed" -> Pair(14f, 7f)
-            else -> Pair(10f, 5f)
+            "compact" -> Pair(4f, 2f)
+            "relaxed" -> Pair(11f, 6f)
+            else -> Pair(7f, 4f)
         }
 
-        if (overlayBgStyle == "transparent") {
-            overlayPreviewView.background = null
-            overlayPreviewView.setShadowLayer(6f, 2f, 2f, Color.BLACK)
+        if (isTransparent) {
+            overlayPreviewBox.background = null
         } else {
-            overlayPreviewView.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
-            overlayPreviewView.background = GradientDrawable().apply {
+            overlayPreviewBox.background = GradientDrawable().apply {
                 setColor(bgColor)
                 this.cornerRadius = cornerRadius
                 setStroke((1 * dp).toInt(), 0x33FFFFFF.toInt())
             }
         }
-        overlayPreviewView.setPadding((padH * dp).toInt(), (padV * dp).toInt(), (padH * dp).toInt(), (padV * dp).toInt())
+        overlayPreviewBox.setPadding((padH * dp).toInt(), (padV * dp).toInt(), (padH * dp).toInt(), (padV * dp).toInt())
+        overlayPreviewBox.removeAllViews()
+
+        fun makeItemTv(raw: String, color: Int): TextView = TextView(this).apply {
+            text = FpsService.formatTightIconText(raw, dp)
+            textSize = overlayFontSize
+            typeface = tf
+            setTextColor(color)
+            includeFontPadding = false
+            isSingleLine = true
+            if (isTransparent) setShadowLayer(6f, 2f, 2f, Color.BLACK)
+        }
+
+        val sepPadH = (1f * dp).toInt().coerceAtLeast(1)
+        val vertGap = (1.5f * dp).toInt().coerceAtLeast(1)
+
+        when (overlayPreviewMode) {
+            0 -> {
+                overlayPreviewBox.orientation = LinearLayout.HORIZONTAL
+                overlayPreviewBox.gravity = Gravity.CENTER_VERTICAL
+                overlayPreviewBox.addView(makeItemTv(activeItems[0].first, activeItems[0].second))
+            }
+            1 -> {
+                overlayPreviewBox.orientation = LinearLayout.VERTICAL
+                overlayPreviewBox.gravity = Gravity.START
+                var idx = 0
+                var rowIdx = 0
+                while (idx < activeItems.size) {
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        if (rowIdx > 0) setPadding(0, vertGap, 0, 0)
+                    }
+                    val end = minOf(idx + effectiveMax, activeItems.size)
+                    for (j in idx until end) {
+                        if (j > idx) {
+                            val sep = TextView(this).apply {
+                                text = "•"
+                                textSize = (overlayFontSize * 0.8f).coerceAtLeast(8f)
+                                typeface = Typeface.SANS_SERIF
+                                setTextColor(0x88FFFFFF.toInt())
+                                includeFontPadding = false
+                                isSingleLine = true
+                                setPadding(sepPadH, 0, sepPadH, 0)
+                                if (isTransparent) setShadowLayer(5f, 1.5f, 1.5f, Color.BLACK)
+                            }
+                            row.addView(sep)
+                        }
+                        row.addView(makeItemTv(activeItems[j].first, activeItems[j].second))
+                    }
+                    overlayPreviewBox.addView(row)
+                    idx = end
+                    rowIdx++
+                }
+            }
+            else -> {
+                overlayPreviewBox.orientation = LinearLayout.VERTICAL
+                overlayPreviewBox.gravity = Gravity.START
+                activeItems.forEachIndexed { idx, (raw, col) ->
+                    val tv = makeItemTv(raw, col)
+                    if (idx > 0) tv.setPadding(0, vertGap, 0, 0)
+                    overlayPreviewBox.addView(tv)
+                }
+            }
+        }
 
         fun highlightGroup(map: Map<String, TextView>, selectedKey: String) {
             map.forEach { (key, btn) ->

@@ -119,6 +119,81 @@ class FpsService : Service() {
         fun getSavedInterval(context: Context): Long {
             return DEFAULT_INTERVAL_MS
         }
+
+        private class TightIconSpan(
+            private val advanceRatio: Float,
+            private val leftBias: Float,
+            private val extraTrailPx: Float = 0f
+        ) : android.text.style.ReplacementSpan() {
+            override fun getSize(
+                paint: android.graphics.Paint,
+                text: CharSequence,
+                start: Int,
+                end: Int,
+                fm: android.graphics.Paint.FontMetricsInt?
+            ): Int {
+                if (fm != null) {
+                    val pfm = paint.fontMetricsInt
+                    fm.ascent = pfm.ascent
+                    fm.descent = pfm.descent
+                    fm.top = pfm.top
+                    fm.bottom = pfm.bottom
+                }
+                val rawW = paint.measureText(text, start, end)
+                return (rawW * advanceRatio + extraTrailPx).toInt().coerceAtLeast(1)
+            }
+
+            override fun draw(
+                canvas: android.graphics.Canvas,
+                text: CharSequence,
+                start: Int,
+                end: Int,
+                x: Float,
+                top: Int,
+                y: Int,
+                bottom: Int,
+                paint: android.graphics.Paint
+            ) {
+                val rawW = paint.measureText(text, start, end)
+                val tightW = rawW * advanceRatio
+                val drawX = x - (rawW - tightW) * leftBias
+                canvas.drawText(text, start, end, drawX, y.toFloat(), paint)
+            }
+        }
+
+        fun formatTightIconText(raw: String, dp: Float): CharSequence {
+            val trailPx = 4f * dp
+            val pairedPrefixes = listOf(
+                "🔋" to "🌡️",
+                "⚙️" to "🌡️",
+                "🎮" to "🌡️"
+            )
+            for ((icon1, icon2) in pairedPrefixes) {
+                val prefix = "$icon1$icon2"
+                if (raw.startsWith(prefix)) {
+                    val value = raw.substring(prefix.length).trimStart()
+                    val s = android.text.SpannableString("$icon1$icon2$value")
+                    s.setSpan(TightIconSpan(0.72f, 0.2f, 0f), 0, icon1.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    s.setSpan(
+                        TightIconSpan(0.60f, 0.55f, trailPx),
+                        icon1.length,
+                        icon1.length + icon2.length,
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                    return s
+                }
+            }
+            val singlePrefixes = listOf("🎞️", "⚡", "⚙️", "🎮", "💾", "🆓", "🔄", "♻️")
+            for (icon in singlePrefixes) {
+                if (raw.startsWith(icon)) {
+                    val value = raw.substring(icon.length).trimStart()
+                    val s = android.text.SpannableString("$icon$value")
+                    s.setSpan(TightIconSpan(0.84f, 0.25f, trailPx), 0, icon.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    return s
+                }
+            }
+            return raw
+        }
     }
 
     private lateinit var wm: WindowManager
@@ -400,81 +475,8 @@ class FpsService : Service() {
         applyExpandLayout(dp)
     }
 
-    private class TightIconSpan(
-        private val advanceRatio: Float,
-        private val leftBias: Float,
-        private val extraTrailPx: Float = 0f
-    ) : android.text.style.ReplacementSpan() {
-        override fun getSize(
-            paint: android.graphics.Paint,
-            text: CharSequence,
-            start: Int,
-            end: Int,
-            fm: android.graphics.Paint.FontMetricsInt?
-        ): Int {
-            if (fm != null) {
-                val pfm = paint.fontMetricsInt
-                fm.ascent = pfm.ascent
-                fm.descent = pfm.descent
-                fm.top = pfm.top
-                fm.bottom = pfm.bottom
-            }
-            val rawW = paint.measureText(text, start, end)
-            return (rawW * advanceRatio + extraTrailPx).toInt().coerceAtLeast(1)
-        }
-
-        override fun draw(
-            canvas: android.graphics.Canvas,
-            text: CharSequence,
-            start: Int,
-            end: Int,
-            x: Float,
-            top: Int,
-            y: Int,
-            bottom: Int,
-            paint: android.graphics.Paint
-        ) {
-            val rawW = paint.measureText(text, start, end)
-            val tightW = rawW * advanceRatio
-            val drawX = x - (rawW - tightW) * leftBias
-            canvas.drawText(text, start, end, drawX, y.toFloat(), paint)
-        }
-    }
-
-    private fun formatTightIconText(raw: String): CharSequence {
-        val dp = resources.displayMetrics.density
-        val trailPx = 4f * dp
-        val pairedPrefixes = listOf(
-            "🔋" to "🌡️",
-            "⚙️" to "🌡️",
-            "🎮" to "🌡️"
-        )
-        for ((icon1, icon2) in pairedPrefixes) {
-            val prefix = "$icon1$icon2"
-            if (raw.startsWith(prefix)) {
-                val value = raw.substring(prefix.length).trimStart()
-                val s = android.text.SpannableString("$icon1$icon2$value")
-                s.setSpan(TightIconSpan(0.72f, 0.2f, 0f), 0, icon1.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                s.setSpan(
-                    TightIconSpan(0.60f, 0.55f, trailPx),
-                    icon1.length,
-                    icon1.length + icon2.length,
-                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
-                return s
-            }
-        }
-        val singlePrefixes = listOf("🎞️", "⚡", "⚙️", "🎮", "💾", "🆓", "🔄", "♻️")
-        for (icon in singlePrefixes) {
-            if (raw.startsWith(icon)) {
-                val value = raw.substring(icon.length).trimStart()
-                val s = android.text.SpannableString("$icon$value")
-                s.setSpan(TightIconSpan(0.84f, 0.25f, trailPx), 0, icon.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                return s
-            }
-        }
-        return raw
-    }
+    private fun formatTightIconText(raw: String): CharSequence =
+        Companion.formatTightIconText(raw, resources.displayMetrics.density)
 
     private fun detachFromParent(v: View) {
         (v.parent as? android.view.ViewGroup)?.removeView(v)
