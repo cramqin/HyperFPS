@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.2.0
+
+### Dynamic 2-Column Status Bar (LSPosed / SystemUI)
+- **Customizable 2-Column Layout Editor**: Configure up to **2 columns** with **1–2 metrics per column** (works on both Left and Right status bar positions) — add, remove, or swap top/bottom order directly in the app.
+- **8 Zero-Root Status Bar Metrics (Values Only)**: Choose from `FPS`, `Battery Temp`, `Watts`, `RAM Free`, `RAM Used`, `CPU Temp` (real core sensors, excluding hardware trip thresholds), `GPU Temp`, and `Shell / Skin Temp` — all read directly inside SystemUI with zero background service.
+- **Dynamic 1-Line / 2-Line Sizing**: Single-metric columns stay centered at your normal `Font Size` (default `FPS` alone looks identical to previous releases); 2-metric columns stack cleanly using the new independent **`2-Line Font Size`** (`6–14 sp`, default `8 sp`) with tabular digits (`tnum`) to prevent horizontal jitter.
+- **True HyperOS Bold Weight**: Uses HyperOS's variable `MiSansVF` font (`'wght' 650` Bold / `'wght' 500` Normal) and explicit `700` weight across other typefaces for crisp, native status bar boldness.
+- **100% Overlay ↔ Status Bar Metric Sync**: Unified thermal zone discovery across Overlay and Status Bar, with expanded overlay metrics synced live onto `ACTION_FPS_UPDATE` so both displays always show the exact same reading.
+
+### Floating Overlay & Live Previews
+- **Shell / Skin Temp (`📱🌡️`)**: Added device shell / board sensor temperature (`board_sensor_temp` / `quiet_therm`) as an 11th selectable expanded overlay metric with its own color picker.
+- **Interactive Overlay Preview**: Tap the Overlay Appearance preview box to cycle **Collapsed** → **Horizontal** → **Vertical** with live icons, per-metric colors, `•` separators, and row wrapping.
+- **Live 2-Column Status Bar Preview**: Status Bar preview strip now renders your exact 1- or 2-column layout in real time.
+
+---
+
 ## v1.1.0
 
 ### Floating Overlay
