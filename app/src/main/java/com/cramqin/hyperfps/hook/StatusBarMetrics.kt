@@ -22,14 +22,17 @@ object StatusBarMetrics {
     const val MAX_COLUMNS = 2
     const val MAX_PER_COLUMN = 2
 
-    val ALL_IDS = listOf("fps", "bat_temp", "watts", "ram_free", "ram_used", "cpu_temp", "gpu_temp", "skin_temp")
+    val ALL_IDS = listOf("fps", "bat_temp", "watts", "ram_free", "ram_used", "cpu_temp", "gpu_temp", "skin_temp", "pcb_temp")
 
     private const val BATTERY_UEVENT_PATH = "/sys/class/power_supply/battery/uevent"
     private const val BOARD_SENSOR_TEMP_PATH = "/sys/class/thermal/thermal_message/board_sensor_temp"
+    // Xiaomi board/PCB zone: thermal_zone71 "batt_temp" (motherboard sensor near SoC, NOT the battery NTC)
+    private const val PCB_ZONE_TYPE = "batt_temp"
 
     @Volatile private var cpuZones: List<String>? = null
     @Volatile private var gpuZones: List<String>? = null
     @Volatile private var skinZones: List<String>? = null
+    @Volatile private var pcbZone: String? = null
 
     fun parseLayout(raw: String?): List<List<String>> {
         val src = raw?.trim().orEmpty().ifEmpty { DEFAULT_LAYOUT }
@@ -90,7 +93,7 @@ object StatusBarMetrics {
             }
         }
 
-        if ("cpu_temp" in needed || "gpu_temp" in needed || "skin_temp" in needed) {
+        if ("cpu_temp" in needed || "gpu_temp" in needed || "skin_temp" in needed || "pcb_temp" in needed) {
             discoverZones()
             if ("cpu_temp" in needed) {
                 out["cpu_temp"] = maxTemp(cpuZones.orEmpty())?.let { String.format(Locale.US, "%.0f°C", it) } ?: "--°C"
@@ -102,12 +105,28 @@ object StatusBarMetrics {
                 val t = readTemp(BOARD_SENSOR_TEMP_PATH) ?: maxTemp(skinZones.orEmpty())
                 out["skin_temp"] = t?.let { String.format(Locale.US, "%.1f°C", it) } ?: "--°C"
             }
+            if ("pcb_temp" in needed) {
+                val p = discoverPcbZone()
+                val t = p?.let { readTemp(it) }
+                out["pcb_temp"] = t?.let { String.format(Locale.US, "%.1f°C", it) } ?: "--°C"
+            }
         }
         return out
     }
 
     private fun kb(line: String): Long =
         line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L
+
+    private fun discoverPcbZone(): String? {
+        pcbZone?.let { return it }
+        if (pcbZone == "") return null
+        val dir = File("/sys/class/thermal").listFiles { f -> f.name.startsWith("thermal_zone") }
+            ?.firstOrNull { z ->
+                runCatching { File(z, "type").readText().trim() == PCB_ZONE_TYPE }.getOrDefault(false)
+            }
+        pcbZone = dir?.let { File(it, "temp").absolutePath } ?: ""
+        return dir?.let { File(it, "temp").absolutePath }
+    }
 
     private fun discoverZones() {
         if (cpuZones != null) return

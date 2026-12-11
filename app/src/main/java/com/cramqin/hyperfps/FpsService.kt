@@ -101,6 +101,7 @@ class FpsService : Service() {
             MetricSpec("cpu_temp", "overlay_metric_cpu_temp", false, "overlay_cpu_temp_color", "#FFAB40", "⚙️🌡️ --°C"),
             MetricSpec("gpu_temp", "overlay_metric_gpu_temp", false, "overlay_gpu_temp_color", "#FF5252", "🎮🌡️ --°C"),
             MetricSpec("skin_temp", "overlay_metric_skin_temp", false, "overlay_skin_temp_color", "#FF80AB", "📱🌡️ --°C"),
+            MetricSpec("pcb_temp", "overlay_metric_pcb_temp", false, "overlay_pcb_temp_color", "#FF6E40", "🖥️🌡️ --°C"),
             MetricSpec("cpu_usage", "overlay_metric_cpu_usage", false, "overlay_cpu_usage_color", "#40C4FF", "⚙️ --%"),
             MetricSpec("gpu_usage", "overlay_metric_gpu_usage", false, "overlay_gpu_usage_color", "#B388FF", "🎮 --%"),
             MetricSpec("ram_used", "overlay_metric_ram_used", false, "overlay_ram_used_color", "#FFD740", "💾 --G"),
@@ -215,6 +216,7 @@ class FpsService : Service() {
     private var cachedCpuThermalPaths: List<String>? = null
     private var cachedGpuThermalPaths: List<String>? = null
     private var cachedSkinThermalPaths: List<String>? = null
+    private var cachedPcbThermalPath: String? = null
     private var prevCpuTotal = -1L
     private var prevCpuIdle = -1L
 
@@ -641,6 +643,7 @@ class FpsService : Service() {
         val needCpuTemp = enabledMetrics["cpu_temp"] == true
         val needGpuTemp = enabledMetrics["gpu_temp"] == true
         val needSkinTemp = enabledMetrics["skin_temp"] == true
+        val needPcbTemp = enabledMetrics["pcb_temp"] == true
         val needCpuUsage = enabledMetrics["cpu_usage"] == true
         val needGpuUsage = enabledMetrics["gpu_usage"] == true
         val needRamUsed = enabledMetrics["ram_used"] == true
@@ -718,6 +721,29 @@ class FpsService : Service() {
                 }
             }
             result["skin_temp"] = if (skinC > 0f) String.format(Locale.US, "📱🌡️ %.1f°C", skinC) else "📱🌡️ --°C"
+        }
+
+        // 3c. Board / PCB Temp (thermal_zone "batt_temp" = motherboard sensor near SoC, NOT the battery NTC)
+        if (needPcbTemp) {
+            var pcbC = -1f
+            var path = cachedPcbThermalPath
+            if (path == null) {
+                path = sh("grep -xl '^batt_temp$' /sys/class/thermal/thermal_zone*/type 2>/dev/null").firstOrNull()
+                    ?.trim()?.removeSuffix("/type")?.let { "$it/temp" }
+                cachedPcbThermalPath = path ?: ""
+            }
+            if (!path.isNullOrEmpty()) {
+                for (line in sh("cat $path 2>/dev/null")) {
+                    val v = line.trim().toFloatOrNull() ?: continue
+                    val c = when {
+                        Math.abs(v) >= 1000f -> v / 1000f
+                        Math.abs(v) >= 200f -> v / 10f
+                        else -> v
+                    }
+                    if (c in -30f..150f && c > pcbC) pcbC = c
+                }
+            }
+            result["pcb_temp"] = if (pcbC > 0f) String.format(Locale.US, "🖥️🌡️ %.1f°C", pcbC) else "🖥️🌡️ --°C"
         }
 
         // 4. CPU Usage % & Peak Freq
@@ -1201,7 +1227,7 @@ class FpsService : Service() {
                             setPackage("com.android.systemui")
                             putExtra("fps", fpsStr)
                             sampledExpanded?.forEach { (id, formatted) ->
-                                if (id in listOf("bat_temp", "watts", "cpu_temp", "gpu_temp", "skin_temp", "ram_free", "ram_used")) {
+                                if (id in listOf("bat_temp", "watts", "cpu_temp", "gpu_temp", "skin_temp", "pcb_temp", "ram_free", "ram_used")) {
                                     val plain = formatted.substringAfter(' ').trim()
                                     if (plain.isNotEmpty()) putExtra("metric_$id", plain)
                                 }

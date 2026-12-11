@@ -1083,6 +1083,7 @@ class MainActivity : Activity() {
         "cpu_temp" -> "CPU Temp"
         "gpu_temp" -> "GPU Temp"
         "skin_temp" -> "Shell / Skin Temp"
+        "pcb_temp" -> "PCB / Board Temp"
         else -> id
     }
 
@@ -1095,6 +1096,7 @@ class MainActivity : Activity() {
         "cpu_temp" -> "52°C"
         "gpu_temp" -> "48°C"
         "skin_temp" -> "37.4°C"
+        "pcb_temp" -> "42.1°C"
         else -> "--"
     }
 
@@ -2128,6 +2130,7 @@ class MainActivity : Activity() {
             "cpu_temp" to "CPU Temp",
             "gpu_temp" to "GPU Temp",
             "skin_temp" to "Shell / Skin Temp",
+            "pcb_temp" to "PCB / Board Temp",
             "cpu_usage" to "CPU Usage & Hz",
             "gpu_usage" to "GPU Usage & Hz",
             "ram_used" to "RAM Used",
@@ -2361,6 +2364,7 @@ class MainActivity : Activity() {
         "cpu_temp" -> "⚙️🌡️ 52°C"
         "gpu_temp" -> "🎮🌡️ 48°C"
         "skin_temp" -> "📱🌡️ 37.4°C"
+        "pcb_temp" -> "🖥️🌡️ 42.1°C"
         "cpu_usage" -> "⚙️ 24% 2.4G"
         "gpu_usage" -> "🎮 37% 320M"
         "ram_used" -> "💾 7.5G"

@@ -769,7 +769,7 @@ object StatusBarFpsHook {
     private fun resolveMetricValue(id: String): String {
         if (id == "fps") return lastFpsText
         return lastMetricValues[id] ?: when (id) {
-            "bat_temp", "cpu_temp", "gpu_temp", "skin_temp" -> "--°C"
+            "bat_temp", "cpu_temp", "gpu_temp", "skin_temp", "pcb_temp" -> "--°C"
             "watts" -> "--W"
             "ram_free", "ram_used" -> "--G"
             else -> "--"

@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.2.5
+
+### PCB / Board Temperature
+- **New `PCB / Board Temp` metric** for both the floating overlay and the status bar metric editor, labeled `🖥️🌡️` on the overlay and `PCB / Board Temp` in-app.
+- **Reads the real motherboard sensor** (`thermal_zone` type `batt_temp` on Xiaomi/SM8850 — the board sensor near the SoC and charging IC, not the battery cell NTC). This is the same reading HyperOS's MCA charging derate watches, so it shows the temperature that actually triggers the 5W charging drop, even when a Peltier cooler keeps the battery NTC cool.
+- Reads directly inside SystemUI (zero-root, cached zone discovery) and syncs to the status bar via `ACTION_FPS_UPDATE` when the overlay is expanded, keeping both displays identical.
+- Defaults to OFF with its own color picker (deep orange `#FF6E40`); the metric now brings the total to 9 selectable status bar metrics and 12 expanded overlay metrics.
+
+---
+
 ## v1.2.0
 
 ### Dynamic 2-Column Status Bar (LSPosed / SystemUI)
