@@ -169,7 +169,8 @@ class FpsService : Service() {
                 "🔋" to "🌡️",
                 "⚙️" to "🌡️",
                 "🎮" to "🌡️",
-                "📱" to "🌡️"
+                "📱" to "🌡️",
+                "🖥️" to "🌡️"
             )
             for ((icon1, icon2) in pairedPrefixes) {
                 val prefix = "$icon1$icon2"
