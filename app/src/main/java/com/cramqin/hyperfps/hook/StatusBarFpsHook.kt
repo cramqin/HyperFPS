@@ -1412,7 +1412,8 @@ object StatusBarFpsHook {
             var line: String?
             var timeline: Long? = null
             var legacy: Long? = null
-            while (reader.readLine().also { line = it } != null) {
+            while (true) {
+                line = reader.readLine() ?: break
                 if (timeline == null) {
                     val m = TIMELINE_FRAMES_RE.find(line)
                     if (m != null) timeline = m.groupValues[1].toLongOrNull()
@@ -1421,6 +1422,7 @@ object StatusBarFpsHook {
                     val m = FRAMES_RE.find(line)
                     if (m != null) legacy = m.groupValues[1].toLongOrNull()
                 }
+                if (timeline != null && legacy != null) break
             }
             proc.destroy()
             timeline ?: legacy
