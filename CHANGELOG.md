@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.2.6
+
+### Phone-Only FPS Counter
+- **FPS now reports the phone's own refresh rate when DisplayPort/HDMI output is active.** The legacy global `totalFrames` counter mixes all displays, so the overlay and status bar could show the monitor's rate (e.g. 60/144 Hz) instead of the phone's 120 Hz.
+- Both pollers (overlay `FpsService` and SystemUI `StatusBarFpsHook`) now prefer the per-mode `totalTimelineFrames` counter — its blocks follow the phone's `mPrimaryFrameRates` order, so block 0 is always the phone's primary mode (120 Hz). Falls back to the legacy global counter when no per-mode blocks exist (older builds / single-display devices).
+- Same reading on overlay, status bar, and Quick Settings tile: all driven by the same phone-only counter.
+
+---
+
 ## v1.2.5
 
 ### PCB / Board Temperature

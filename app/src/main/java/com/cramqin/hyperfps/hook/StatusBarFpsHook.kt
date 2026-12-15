@@ -118,6 +118,7 @@ object StatusBarFpsHook {
     @Volatile private var lastOverlaySyncTime = 0L
 
     private val FRAMES_RE = Regex("""totalFrames\s*=\s*(\d+)""")
+    private val TIMELINE_FRAMES_RE = Regex("""totalTimelineFrames\s*=\s*(\d+)""")
 
     private fun resolveMiStatusBarTypeface(bold: Boolean): Typeface? {
         if (!miTfChecked) {
@@ -1398,21 +1399,31 @@ object StatusBarFpsHook {
         }
     }
 
+    /**
+     * Phone-only frame counter. When an external display (DP/HDMI/USB) is attached, the legacy
+     * global totalFrames mixes both displays. Per-mode totalTimelineFrames blocks follow
+     * mPrimaryFrameRates order; the phone's primary mode (120Hz) is block 0.
+     * Falls back to legacy totalFrames when no phone-only block is found.
+     */
     private fun readTotalFrames(): Long? {
         return try {
             val proc = ProcessBuilder("dumpsys", "SurfaceFlinger", "--timestats", "-dump").start()
             val reader = proc.inputStream.bufferedReader()
             var line: String?
-            var frames: Long? = null
+            var timeline: Long? = null
+            var legacy: Long? = null
             while (reader.readLine().also { line = it } != null) {
-                val m = FRAMES_RE.find(line!!)
-                if (m != null) {
-                    frames = m.groupValues[1].toLongOrNull()
-                    break
+                if (timeline == null) {
+                    val m = TIMELINE_FRAMES_RE.find(line)
+                    if (m != null) timeline = m.groupValues[1].toLongOrNull()
+                }
+                if (legacy == null) {
+                    val m = FRAMES_RE.find(line)
+                    if (m != null) legacy = m.groupValues[1].toLongOrNull()
                 }
             }
             proc.destroy()
-            frames
+            timeline ?: legacy
         } catch (_: Exception) {
             null
         }

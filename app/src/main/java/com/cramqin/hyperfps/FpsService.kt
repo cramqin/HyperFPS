@@ -85,6 +85,7 @@ class FpsService : Service() {
         private const val CHANNEL = "fps"
         private const val BATTERY_UEVENT_PATH = "/sys/class/power_supply/battery/uevent"
         private val FRAMES_RE = Regex("""totalFrames\s*=\s*(\d+)""")
+        private val TIMELINE_FRAMES_RE = Regex("""totalTimelineFrames\s*=\s*(\d+)""")
 
         data class MetricSpec(
             val id: String,
@@ -1165,11 +1166,18 @@ class FpsService : Service() {
                     Thread.sleep(DEFAULT_INTERVAL_MS)
                     if (!screenOn || !alive) continue
 
-                    val out = sh("dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | grep -m1 totalFrames")
                     val now = SystemClock.elapsedRealtimeNanos()
                     val secs = (now - lastTime) / 1e9
                     lastTime = now
-                    val currentFrames = out.firstNotNullOfOrNull {
+                    // Phone-only frame counter: when an external display (DP/HDMI/USB) is attached,
+                    // the legacy global totalFrames mixes both displays. Per-mode totalTimelineFrames
+                    // blocks follow mPrimaryFrameRates order; the phone's primary mode (120Hz) is block 0.
+                    // Fall back to legacy totalFrames when no phone-only block is found.
+                    val dumpLines = sh("dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | grep -E '^totalTimelineFrames|^totalFrames'")
+                    val phoneCounter = dumpLines.firstNotNullOfOrNull {
+                        TIMELINE_FRAMES_RE.find(it)?.groupValues?.get(1)?.toLongOrNull()
+                    }
+                    val currentFrames = phoneCounter ?: dumpLines.firstNotNullOfOrNull {
                         FRAMES_RE.find(it)?.groupValues?.get(1)?.toLongOrNull()
                     }
                     val fpsVal = if (currentFrames != null && lastFrames >= 0 && secs > 0) {
