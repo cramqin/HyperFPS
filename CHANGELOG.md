@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.2.1
+
+### Status Bar 2-Line Centering
+- **True geometric centering for 2-metric columns**: The `0.86` line-spacing multiplier compresses the gap between the two stacked values, which pulled the second line upward and made a 2-metric column read top-anchored even with `Vertical Offset = 0`. The block now shifts down by half the saved inter-line gap, so `0` lands the two values on the bar's true geometric center. The `Vertical Offset` control still nudges from that centered position.
+- Single-metric columns (multiplier `1.0`, no saved gap) are unchanged.
+
+---
+
 ## v1.2.6
 
 ### Phone-Only FPS Counter

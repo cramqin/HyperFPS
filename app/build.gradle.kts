@@ -11,8 +11,8 @@ android {
         applicationId = "com.cramqin.hyperfps"
         minSdk = 30
         targetSdk = 35
-        versionCode = 126
-        versionName = "1.2.6"
+        versionCode = 121
+        versionName = "1.2.1"
     }
 
     signingConfigs {

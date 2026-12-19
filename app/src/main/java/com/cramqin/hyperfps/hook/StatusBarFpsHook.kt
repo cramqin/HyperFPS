@@ -823,8 +823,23 @@ object StatusBarFpsHook {
                 tv.setLineSpacing(0f, 1.0f)
                 tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, statusBarFontSize)
             }
+            // True geometric centering: with includeFontPadding off and a <1.0 line-spacing
+            // multiplier, the 0.86 multiplier compresses the inter-line gap below the
+            // 1.0 baseline gap, pulling line 2 upward and making the 2-line ink block
+            // read top-biased inside its centered line-space box. Shift the block down
+            // by half the saved inter-line gap so Vertical Offset 0 lands on the bar's
+            // geometric center; the user offset still nudges from that centered position.
+            // Single-line columns use multiplier 1.0 (no saved gap), so no correction.
+            var centeringTransY = transY
+            if (twoLines) {
+                val savedGap = (tv.textSize * (1.0f - tv.lineSpacingMultiplier))
+                val shiftDown = savedGap / 2.0f
+                if (shiftDown > 0.5f) {
+                    centeringTransY = transY + shiftDown
+                }
+            }
             tv.translationX = 0f
-            tv.translationY = transY
+            tv.translationY = centeringTransY
             tv.gravity = Gravity.CENTER
             tv.setPaddingRelative(padStart, 0, padEnd, 0)
             tv.text = formatColumnText(colIds)
@@ -1210,6 +1225,24 @@ object StatusBarFpsHook {
         }
     }
 
+    /**
+     * The geometric-centering correction that [applyColumnsStyleAndText] applies to a
+     * 2-line column so the ink block lands on the bar's true center when Vertical
+     * Offset is 0. The 0.86 line-spacing multiplier saves `size*(1-mult)` of gap
+     * between the two lines and pulls line 2 up, so half that saved gap is shifted
+     * down to recenter. Mirrors the inline formula in [styleCol] so the text-update
+     * path and the style path agree. Returns 0f for single-line columns (mult = 1.0).
+     */
+    private fun twoLineCenteringCorrection(tv: TextView): Float {
+        val twoLines = tv.maxLines >= 2 && tv.textSize > 0f
+        if (!twoLines) return 0f
+        // Mirror of the inline correction in applyColumnsStyleAndText's styleCol:
+        // half the inter-line gap saved by the <1.0 multiplier, moved down to recenter.
+        val savedGap = tv.textSize * (1.0f - tv.lineSpacingMultiplier)
+        val shiftDown = savedGap / 2.0f
+        return if (shiftDown > 0.5f) shiftDown else 0f
+    }
+
     private fun updateStatusBarDisplay() {
         val cols = StatusBarMetrics.parseLayout(statusBarLayout)
         val col1Text = formatColumnText(cols[0])
@@ -1245,7 +1278,7 @@ object StatusBarFpsHook {
                         val lp = v.layoutParams ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
                         initStatusbarFpsIcon(v.context, lp, v)
                     } else {
-                        val expectedTransY = statusBarVerticalOffset * dm.density
+                        val expectedTransY = statusBarVerticalOffset * dm.density + twoLineCenteringCorrection(c1)
                         if (java.lang.Math.abs(c1.translationY - expectedTransY) > 0.5f) {
                             c1.translationY = expectedTransY
                             c2?.translationY = expectedTransY
