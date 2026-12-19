@@ -119,6 +119,10 @@ object StatusBarFpsHook {
 
     private val FRAMES_RE = Regex("""totalFrames\s*=\s*(\d+)""")
     private val TIMELINE_FRAMES_RE = Regex("""totalTimelineFrames\s*=\s*(\d+)""")
+    private val TIMELINE_RENDER_RATE_RE = Regex("""^renderRate\s*=\s*(\d+(?:\.\d+)?)\s*fps""")
+
+    // u16 counter used by totalFrames / totalTimelineFrames blocks.
+    private const val FRAMES_COUNTER_PERIOD = 65536L
 
     private fun resolveMiStatusBarTypeface(bold: Boolean): Typeface? {
         if (!miTfChecked) {
@@ -1383,8 +1387,11 @@ object StatusBarFpsHook {
                         if (lastTotalFrames > 0L && lastSampleTime > 0L) {
                             val dtSec = (now - lastSampleTime) / 1000.0
                             if (dtSec >= 0.8 && dtSec <= 5.0) {
-                                val dFrames = totalFrames - lastTotalFrames
-                                if (dFrames >= 0) {
+                                // u16 wrap-aware delta: when the raw value decreases,
+                                // the counter rolled over 65536, so add one full period.
+                                val rawDelta = totalFrames - lastTotalFrames
+                                val dFrames = if (rawDelta < 0) rawDelta + FRAMES_COUNTER_PERIOD else rawDelta
+                                if (dFrames in 0L..(360.0 * dtSec * 4).toLong()) {
                                     val computedFps = (dFrames / dtSec).coerceIn(0.0, 360.0)
                                     val fpsStr = Math.round(computedFps).toInt().toString()
                                     mainHandler.post { updateFpsText(fpsStr) }
@@ -1438,27 +1445,44 @@ object StatusBarFpsHook {
      * mPrimaryFrameRates order; the phone's primary mode (120Hz) is block 0.
      * Falls back to legacy totalFrames when no phone-only block is found.
      */
+    /**
+     * Phone-only, wrap-safe frame counter.
+     *
+     * SurfaceFlinger timestats dumps one block per display mode. Each block's
+     * `totalTimelineFrames` (or legacy `totalFrames`) is a **u16 counter that wraps
+     * at 65536**, so a raw decrease between two samples means a wrap happened and the
+     * true delta is `(last - cur) + 65536`.
+     *
+     * The phone's own panel is the block with the **highest `renderRate`** (360 Hz
+     * vsync on a 360 Hz panel; external monitors report lower rates). The old
+     * "first nonzero block" heuristic sat on block 0, which on this panel is frozen,
+     * producing 0 fps.
+     */
     private fun readTotalFrames(): Long? {
         return try {
             val proc = ProcessBuilder("dumpsys", "SurfaceFlinger", "--timestats", "-dump").start()
             val reader = proc.inputStream.bufferedReader()
             var line: String?
-            var timeline: Long? = null
-            var legacy: Long? = null
+            val blocks = mutableListOf<Pair<Long, Long>>() // (renderRateHz, counter)
+            var pendingRate = -1L
             while (true) {
                 line = reader.readLine() ?: break
-                if (timeline == null) {
-                    val m = TIMELINE_FRAMES_RE.find(line)
-                    if (m != null) timeline = m.groupValues[1].toLongOrNull()
+                when {
+                    TIMELINE_RENDER_RATE_RE.matches(line.trim()) -> {
+                        pendingRate = line.substringAfter('=', "").substringBefore(' ').trim().toLongOrNull() ?: -1L
+                    }
+                    TIMELINE_FRAMES_RE.containsMatchIn(line) -> {
+                        val c = TIMELINE_FRAMES_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                        if (c > 0L) blocks.add(pendingRate to c)
+                    }
+                    FRAMES_RE.containsMatchIn(line) -> {
+                        val c = FRAMES_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                        if (c > 0L) blocks.add(-1L to c)
+                    }
                 }
-                if (legacy == null) {
-                    val m = FRAMES_RE.find(line)
-                    if (m != null) legacy = m.groupValues[1].toLongOrNull()
-                }
-                if (timeline != null && legacy != null) break
             }
             proc.destroy()
-            timeline ?: legacy
+            blocks.maxByOrNull { it.first }?.second
         } catch (_: Exception) {
             null
         }

@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.3.1
+
+### FPS Counter — Phone-Only, Wrap-Safe
+- **Fixed 0 fps / wrong-block selection**: The phone-only FPS fix in v1.2.6 picked the first `totalTimelineFrames` block, which on this panel (SM8850 / 360 Hz vsync) is a **frozen sub-mode** — the overlay and status bar sat on 0 fps. Now both pickers select the **highest-rate** timestats block (the phone's own panel; any attached DP/HDMI display reports a lower rate and is ignored).
+- **u16 wrap handling**: `totalFrames` / `totalTimelineFrames` roll over at **65536**. A raw value decreasing between two samples is a wrap, not a negative delta; the delta is now `(last - cur) + 65536` when a rollover is detected. This removes both the 0-fps dropouts and the occasional over-cap spikes the wrap was causing.
+- The status bar's local poller (`StatusBarFpsHook.readTotalFrames`) uses the identical highest-rate + wrap-safe logic so it and the overlay always agree.
+
+---
+
 ## v1.3.0
 
 ### Status Bar 2-Line Centering

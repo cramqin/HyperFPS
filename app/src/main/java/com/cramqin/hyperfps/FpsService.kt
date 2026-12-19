@@ -86,6 +86,7 @@ class FpsService : Service() {
         private const val BATTERY_UEVENT_PATH = "/sys/class/power_supply/battery/uevent"
         private val FRAMES_RE = Regex("""totalFrames\s*=\s*(\d+)""")
         private val TIMELINE_FRAMES_RE = Regex("""totalTimelineFrames\s*=\s*(\d+)""")
+        private val TIMELINE_RENDER_RATE_RE = Regex("""^renderRate\s*=\s*(\d+(?:\.\d+)?)\s*fps""")
 
         data class MetricSpec(
             val id: String,
@@ -1147,6 +1148,7 @@ class FpsService : Service() {
                 sh("dumpsys SurfaceFlinger --timestats -enable >/dev/null 2>&1")
                 var lastTime = SystemClock.elapsedRealtimeNanos()
                 var lastFrames = -1L
+                var lastBestBlockRaw = -1L
 
                 while (alive) {
                     // Battery Saver: If screen is turned off, pause polling completely
@@ -1159,6 +1161,7 @@ class FpsService : Service() {
                         if (!alive) break
                         lastTime = SystemClock.elapsedRealtimeNanos()
                         lastFrames = -1L
+                        lastBestBlockRaw = -1L
                         prevCpuTotal = -1L
                         prevCpuIdle = -1L
                     }
@@ -1173,26 +1176,75 @@ class FpsService : Service() {
                     // the legacy global totalFrames mixes both displays. Per-mode totalTimelineFrames
                     // blocks follow mPrimaryFrameRates order; the phone's primary mode (120Hz) is block 0.
                     // Fall back to legacy totalFrames when no phone-only block is found.
-                    val dumpLines = sh("dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | grep -E '^totalTimelineFrames|^totalFrames'")
-                    val phoneCounter = dumpLines.firstNotNullOfOrNull {
-                        TIMELINE_FRAMES_RE.find(it)?.groupValues?.get(1)?.toLongOrNull()
+                    // Phone-only FPS: pick the highest-frequency render timeline block
+                    // (phone's own vsync cadence; external monitors report lower rates).
+                    // 64-bit totalTimelineFrames values never wrap; totalFrames wraps at 65536,
+                    // so add 65536 * wrap count when the value decreases.
+                    // Phone-only FPS: pick the highest-frequency render timeline block
+                    // (the phone panel's own vsync cadence; attached external displays
+                    // report lower rates). TotalFrames wraps at 65536, so accumulate
+                    // wraps against lastFrames when the raw value decreases.
+                    // Phone-only FPS with wrap-safe deltas.
+                    //
+                    // Each SurfaceFlinger timestats block belongs to one display mode and
+                    // reports its `renderRate`. The phone panel is the block running at
+                    // the HIGHEST rate - a 360Hz vsync panel with a 120Hz content cap,
+                    // or a 120Hz panel when it is the fastest thing on the bus; an
+                    // attached external display (60Hz / 144Hz) always reports a lower
+                    // rate than the phone's own panel. Picking the highest-rate block
+                    // therefore gives the phone's own frames and ignores the monitor.
+                    // The previous "first nonzero totalTimelineFrames" heuristic sat on
+                    // block 0, which on this panel is a frozen sub-mode, and reported 0.
+                    //
+                    // totalFrames / totalTimelineFrames are u16 counters that wrap at
+                    // 65536. When the raw value decreases between two samples of the
+                    // SAME block, that is a wrap: the true delta is (last - cur) + 65536.
+                    // If the block set itself changed (mode switch, DP connect/disconnect)
+                    // the baseline resets - we never mix two different counters.
+                    val dumpLines = sh("dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | grep -E '^renderRate|^totalTimelineFrames|^totalFrames'")
+                    val blocks = mutableListOf<Pair<Long, Long>>() // (renderRateHz, counter)
+                    var pendingRate = -1L
+                    for (line in dumpLines) {
+                        when {
+                            TIMELINE_RENDER_RATE_RE.matches(line.trim()) -> {
+                                pendingRate = line.substringAfter('=', "").substringBefore(' ').trim().toLongOrNull() ?: -1L
+                            }
+                            TIMELINE_FRAMES_RE.containsMatchIn(line) -> {
+                                val c = TIMELINE_FRAMES_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                                if (c > 0L) blocks.add(pendingRate to c)
+                            }
+                            FRAMES_RE.containsMatchIn(line) -> {
+                                val c = FRAMES_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                                if (c > 0L) blocks.add(-1L to c)
+                            }
+                        }
                     }
-                    val currentFrames = phoneCounter ?: dumpLines.firstNotNullOfOrNull {
-                        FRAMES_RE.find(it)?.groupValues?.get(1)?.toLongOrNull()
+                    var currentFrames: Long? = null
+                    if (blocks.isNotEmpty()) {
+                        val best = blocks.maxBy { it.first }
+                        val sameBlock = lastBestBlockRaw >= 0 && blocks.any { it.second == lastBestBlockRaw }
+                        val base = if (sameBlock) {
+                            val delta = (best.second - lastBestBlockRaw).toLong()
+                            if (delta < 0) {
+                                // wrap: u16 rollover distance, add one full period
+                                (lastBestBlockRaw - best.second).toLong() + 65536L
+                            } else delta.toLong()
+                        } else {
+                            // first sample, or the block set changed (mode switch):
+                            // seed the baseline so we don't mix two different counters.
+                            lastBestBlockRaw = best.second
+                            0L
+                        }
+                        lastBestBlockRaw = best.second
+                        currentFrames = base
+                        lastFrames = best.second
                     }
-                    val fpsVal = if (currentFrames != null && lastFrames >= 0 && secs > 0) {
-                        val deltaFrames = (currentFrames - lastFrames).coerceAtLeast(0)
-                        deltaFrames / secs
-                    } else null
-
-                    if (currentFrames != null) {
-                        lastFrames = currentFrames
-                    }
+                    val fpsVal = if (currentFrames != null && secs > 0) currentFrames / secs else null
 
                     val fpsInt = fpsVal?.let { Math.round(it).toInt() }
                     val fpsStr = fpsInt?.toString() ?: "0"
-                    val label = if (currentFrames == null) "no root" else "$fpsStr fps"
-                    val overlayLabel = if (currentFrames == null) "no root" else "🎞️ $fpsStr"
+                    val label = if (blocks.isEmpty()) "no root" else "$fpsStr fps"
+                    val overlayLabel = if (blocks.isEmpty()) "no root" else "🎞️ $fpsStr"
 
                     // Avoid redundant layout/draw invalidations if text is unchanged
                     if (overlayLabel != lastOverlayLabel) {
@@ -1231,7 +1283,7 @@ class FpsService : Service() {
                         }
                     }
 
-                    if (currentFrames != null && fpsVal != null) {
+                    if (blocks.isNotEmpty() && fpsVal != null) {
                         val syncIntent = Intent(ACTION_FPS_UPDATE).apply {
                             setPackage("com.android.systemui")
                             putExtra("fps", fpsStr)
