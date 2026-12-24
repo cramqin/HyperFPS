@@ -1239,7 +1239,7 @@ class FpsService : Service() {
                         val best = deltas.maxByOrNull { it.third } ?: Triple("none", 0L, -1L)
                         currentFrames = if (best.third < 0L) 0L else best.third.toLong()
                         // Update baseline: keep only keys seen this poll
-                        lastBlockRaw = HashMap(blockCounters)
+                        lastBlockRaw = HashMap<String, Long>().apply { putAll(blockCounters) }
                         lastFrames = best.second
                     }
                     val hasBlocks = blockCounters.isNotEmpty()

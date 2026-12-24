@@ -1398,7 +1398,7 @@ object StatusBarFpsHook {
                         // First poll: all deltas are -1, seed baselines, report 0.
                         val best = deltas.maxByOrNull { it.third } ?: Triple("none", 0L, -1L)
                         val dFrames = if (best.third < 0L) 0L else best.third.toLong()
-                        lastBlockRaw = HashMap(blockCounters.map { it.first to it.second })
+                        lastBlockRaw = HashMap<String, Long>().apply { putAll(blockCounters) }
                         if (lastTotalFrames > 0L && lastSampleTime > 0L) {
                             val dtSec = (now - lastSampleTime) / 1000.0
                             if (dtSec >= 0.8 && dtSec <= 5.0) {
