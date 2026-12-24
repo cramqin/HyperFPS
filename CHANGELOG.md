@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.3.2
+
+### FPS Counter — Active-Mode Block Selection
+- **Fixed 0 fps when overlay or status bar is enabled**: v1.3.1 picked the timestats block with the **highest `renderRate`**, but on a 360 Hz vsync panel with a 120 Hz content cap that block's `totalTimelineFrames` counter only advances on vsync ticks — it's nearly frozen while content renders at 120 Hz, so the readout sat at 0 fps. Both pollers now track each block's raw counter across polls and pick the block whose counter **advanced the most** since the last poll, i.e. the mode actually rendering content.
+- **Removed incorrect u16 wrap logic**: `totalTimelineFrames` / `totalFrames` are 32-bit counters on current hardware (observed values well above 65536); the 65536 rollover correction in v1.3.1 could corrupt deltas. A raw decrease now simply means the block set changed (mode switch / DP connect) and the baseline re-seeds.
+- `StatusBarFpsHook.readTotalFrames` replaced with `readBlockValues`, which returns the per-block counter list; the hook's delta computation matches the overlay's.
+
+---
+
 ## v1.3.1
 
 ### FPS Counter — Phone-Only, Wrap-Safe

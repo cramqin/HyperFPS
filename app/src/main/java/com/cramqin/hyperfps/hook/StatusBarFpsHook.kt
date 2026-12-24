@@ -119,10 +119,6 @@ object StatusBarFpsHook {
 
     private val FRAMES_RE = Regex("""totalFrames\s*=\s*(\d+)""")
     private val TIMELINE_FRAMES_RE = Regex("""totalTimelineFrames\s*=\s*(\d+)""")
-    private val TIMELINE_RENDER_RATE_RE = Regex("""^renderRate\s*=\s*(\d+(?:\.\d+)?)\s*fps""")
-
-    // u16 counter used by totalFrames / totalTimelineFrames blocks.
-    private const val FRAMES_COUNTER_PERIOD = 65536L
 
     private fun resolveMiStatusBarTypeface(bold: Boolean): Typeface? {
         if (!miTfChecked) {
@@ -1332,11 +1328,14 @@ object StatusBarFpsHook {
         workerHandler = object : Handler(thread.looper) {
             private var lastSampleTime = 0L
             private var lastTotalFrames = -1L
+            // key -> rawCounter from the previous poll, for per-counter deltas
+            private var lastBlockRaw = HashMap<String, Long>()
 
             override fun handleMessage(msg: Message) {
                 if (msg.what == MSG_WORKER_TICK) {
                     if (!isEnabled || isDozingOrScreenOff) {
                         lastTotalFrames = -1L
+                        lastBlockRaw = HashMap()
                         return
                     }
                     val nextDelay = sampleFpsAndReschedule()
@@ -1352,6 +1351,7 @@ object StatusBarFpsHook {
 
                 if (!isEnabled || isDozingOrScreenOff) {
                     lastTotalFrames = -1L
+                    lastBlockRaw = HashMap()
                     lastSampleTime = now
                     return STATUSBAR_POLL_INTERVAL_MS
                 }
@@ -1382,15 +1382,26 @@ object StatusBarFpsHook {
 
                 try {
                     ensureTimestatsEnabled()
-                    val totalFrames = readTotalFrames()
-                    if (totalFrames != null && totalFrames > 0L) {
+                    // Track each counter (keyed by displayRefreshRate or layer ordinal)
+                    // across polls and pick the one that advanced the most since the
+                    // last poll — the actively-rendering mode, on any panel.
+                    // totalTimelineFrames values are 32-bit on current hardware.
+                    val blockCounters = readBlockValues()
+                    if (!blockCounters.isNullOrEmpty()) {
+                        val prev = lastBlockRaw // key -> rawCounter from previous poll
+                        val deltas = blockCounters.map { (key, raw) ->
+                            val old = prev[key] ?: -1L
+                            val d = if (old >= 0L && raw >= old) (raw - old) else -1L
+                            Triple(key, raw, d)
+                        }
+                        // The active counter is the one that advanced the most.
+                        // First poll: all deltas are -1, seed baselines, report 0.
+                        val best = deltas.maxByOrNull { it.third } ?: Triple("none", 0L, -1L)
+                        val dFrames = if (best.third < 0L) 0L else best.third.toLong()
+                        lastBlockRaw = HashMap(blockCounters.map { it.first to it.second })
                         if (lastTotalFrames > 0L && lastSampleTime > 0L) {
                             val dtSec = (now - lastSampleTime) / 1000.0
                             if (dtSec >= 0.8 && dtSec <= 5.0) {
-                                // u16 wrap-aware delta: when the raw value decreases,
-                                // the counter rolled over 65536, so add one full period.
-                                val rawDelta = totalFrames - lastTotalFrames
-                                val dFrames = if (rawDelta < 0) rawDelta + FRAMES_COUNTER_PERIOD else rawDelta
                                 if (dFrames in 0L..(360.0 * dtSec * 4).toLong()) {
                                     val computedFps = (dFrames / dtSec).coerceIn(0.0, 360.0)
                                     val fpsStr = Math.round(computedFps).toInt().toString()
@@ -1409,9 +1420,10 @@ object StatusBarFpsHook {
                                 }
                             }
                         }
-                        lastTotalFrames = totalFrames
+                        lastTotalFrames = best.second
                         lastSampleTime = now
                     } else {
+                        lastBlockRaw = HashMap()
                         lastTotalFrames = -1L
                         lastSampleTime = now
                     }
@@ -1440,49 +1452,51 @@ object StatusBarFpsHook {
     }
 
     /**
-     * Phone-only frame counter. When an external display (DP/HDMI/USB) is attached, the legacy
-     * global totalFrames mixes both displays. Per-mode totalTimelineFrames blocks follow
-     * mPrimaryFrameRates order; the phone's primary mode (120Hz) is block 0.
-     * Falls back to legacy totalFrames when no phone-only block is found.
-     */
-    /**
-     * Phone-only, wrap-safe frame counter.
+     * Read all per-mode / per-layer frame counters from a single timestats dump.
      *
-     * SurfaceFlinger timestats dumps one block per display mode. Each block's
-     * `totalTimelineFrames` (or legacy `totalFrames`) is a **u16 counter that wraps
-     * at 65536**, so a raw decrease between two samples means a wrap happened and the
-     * true delta is `(last - cur) + 65536`.
+     * Each counter gets a stable key: mode blocks are keyed by their
+     * displayRefreshRate (e.g. "mode_120"), per-layer totalFrames by an ordinal
+     * ("layer_0"), the leading global totalFrames as "global". Keys are stable
+     * across polls while the mode set is unchanged, so the caller can compute
+     * per-counter deltas and pick the one that advanced the most — the actively
+     * rendering mode, regardless of which rate that is on this device.
      *
-     * The phone's own panel is the block with the **highest `renderRate`** (360 Hz
-     * vsync on a 360 Hz panel; external monitors report lower rates). The old
-     * "first nonzero block" heuristic sat on block 0, which on this panel is frozen,
-     * producing 0 fps.
+     * totalTimelineFrames / totalFrames are 32-bit counters on current hardware
+     * (values well above 65536 observed), so no u16 wrap correction is needed.
      */
-    private fun readTotalFrames(): Long? {
+    private fun readBlockValues(): List<Pair<String, Long>>? {
         return try {
             val proc = ProcessBuilder("dumpsys", "SurfaceFlinger", "--timestats", "-dump").start()
             val reader = proc.inputStream.bufferedReader()
             var line: String?
-            val blocks = mutableListOf<Pair<Long, Long>>() // (renderRateHz, counter)
-            var pendingRate = -1L
+            val counters = mutableListOf<Pair<String, Long>>()
+            var pendingRefreshRate: String? = null
+            var layerOrdinal = 0
             while (true) {
                 line = reader.readLine() ?: break
                 when {
-                    TIMELINE_RENDER_RATE_RE.matches(line.trim()) -> {
-                        pendingRate = line.substringAfter('=', "").substringBefore(' ').trim().toLongOrNull() ?: -1L
+                    line.startsWith("displayRefreshRate") -> {
+                        pendingRefreshRate = line.substringAfter('=', "").substringBefore(' ').trim()
                     }
                     TIMELINE_FRAMES_RE.containsMatchIn(line) -> {
                         val c = TIMELINE_FRAMES_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                        if (c > 0L) blocks.add(pendingRate to c)
+                        if (c > 0L) {
+                            val key = pendingRefreshRate?.let { "mode_$it" } ?: "layer_l$layerOrdinal"
+                            counters.add(key to c)
+                        }
                     }
                     FRAMES_RE.containsMatchIn(line) -> {
                         val c = FRAMES_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                        if (c > 0L) blocks.add(-1L to c)
+                        if (c > 0L) {
+                            val key = if (pendingRefreshRate == null) "global" else "layer_$layerOrdinal"
+                            if (pendingRefreshRate != null) layerOrdinal++
+                            counters.add(key to c)
+                        }
                     }
                 }
             }
             proc.destroy()
-            blocks.maxByOrNull { it.first }?.second
+            counters
         } catch (_: Exception) {
             null
         }
