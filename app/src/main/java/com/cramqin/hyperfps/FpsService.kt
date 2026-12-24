@@ -1171,57 +1171,37 @@ class FpsService : Service() {
                     val now = SystemClock.elapsedRealtimeNanos()
                     val secs = (now - lastTime) / 1e9
                     lastTime = now
-                    // Phone-only frame counter: when an external display (DP/HDMI/USB) is attached,
-                    // the legacy global totalFrames mixes both displays. Per-mode totalTimelineFrames
-                    // blocks follow mPrimaryFrameRates order; the phone's primary mode (120Hz) is block 0.
-                    // Fall back to legacy totalFrames when no phone-only block is found.
-                    // SurfaceFlinger timestats dumps one block per display mode and
-                    // one per layer. Each mode block carries a displayRefreshRate;
-                    // each layer block's per-layer totalFrames / totalTimelineFrames
-                    // are its own counters.
+                    // SurfaceFlinger timestats dumps per-layer blocks, each with a
+                    // totalFrames counter for that layer's content frames. The first
+                    // totalFrames line in the dump is the global total across all
+                    // layers; the rest are per-layer counters.
                     //
-                    // Phone-only FPS that works across devices without hardcoding:
-                    // track every counter (keyed by its displayRefreshRate when a mode
-                    // block, by its ordinal otherwise) across polls and pick the
-                    // counter that advanced the most since the last poll. That is
-                    // always the actively-rendering mode on whatever panel is in use
-                    // (a 360 Hz vsync panel capped at 120 Hz content: the 360 Hz mode
-                    // counter barely moves, the 120 Hz content mode advances at full
-                    // speed). No assumption about which rate is "the phone's".
+                    // FPS strategy that works across panels without hardcoding any
+                    // rate: track each totalFrames counter (flat ordinal key, stable
+                    // while the layer set is unchanged) across polls and report the
+                    // largest delta. The actively-rendering layer has the largest
+                    // delta. totalTimelineFrames (vsync-tick counters in the mode
+                    // blocks) are deliberately excluded — they count vsyncs, not
+                    // content frames, and inflate the readout to the panel's vsync
+                    // rate instead of the content rate.
                     //
-                    // totalTimelineFrames / totalFrames are 32-bit counters on current
-                    // hardware (values well above 65536 observed), so no u16 wrap
-                    // correction is applied; a negative delta means the counter set
-                    // changed (mode switch / DP connect) and that entry re-seeds.
-                    val dumpLines = sh("dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | grep -E '^(displayRefreshRate|renderRate|totalTimelineFrames|totalFrames)'")
-                    // Stable key: mode blocks use their displayRefreshRate, layer
-                    // blocks use an ordinal ("layer_N"). Counters that repeat the
-                    // same rate on different dumps are still distinguishable because
-                    // only the *active* one advances, so max-delta picks it either way.
+                    // totalFrames values are 32-bit counters on current hardware
+                    // (values well above 65536 observed), so no u16 wrap correction
+                    // is applied; a negative delta means the layer set changed
+                    // (mode switch / DP connect) and that entry re-seeds.
+                    val dumpLines = sh("dumpsys SurfaceFlinger --timestats -dump 2>/dev/null | grep -E '^totalFrames'")
+                    // Per-layer content frame counters, flat ordinal keys (c0, c1, …)
+                    // in dump order. Dump order is stable across consecutive polls,
+                    // so ordinals always map to the same layer. No rate or mode
+                    // assumptions — works on any panel.
                     val blockCounters = mutableListOf<Pair<String, Long>>()
-                    var pendingRefreshRate: String? = null
-                    var layerOrdinal = 0
+                    var ordinal = 0
                     for (line in dumpLines) {
-                        when {
-                            line.startsWith("displayRefreshRate") -> {
-                                pendingRefreshRate = line.substringAfter('=', "").substringBefore(' ').trim()
-                            }
-                            FRAMES_RE.containsMatchIn(line) -> {
-                                // totalFrames: first occurrence (before any mode block)
-                                // is the global legacy counter; later ones are per-layer.
-                                val c = FRAMES_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                                if (c > 0L) {
-                                    val key = if (pendingRefreshRate == null) "global" else "layer_$layerOrdinal"
-                                    if (pendingRefreshRate != null) layerOrdinal++
-                                    blockCounters.add(key to c)
-                                }
-                            }
-                            TIMELINE_FRAMES_RE.containsMatchIn(line) -> {
-                                val c = TIMELINE_FRAMES_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                                if (c > 0L) {
-                                    val key = pendingRefreshRate?.let { "mode_$it" } ?: "layer_l${layerOrdinal}"
-                                    blockCounters.add(key to c)
-                                }
+                        FRAMES_RE.containsMatchIn(line) && run {
+                            val c = FRAMES_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                            if (c > 0L) {
+                                blockCounters.add("c$ordinal" to c)
+                                ordinal++
                             }
                         }
                     }

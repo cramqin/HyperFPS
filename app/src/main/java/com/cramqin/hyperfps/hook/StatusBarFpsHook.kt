@@ -118,7 +118,6 @@ object StatusBarFpsHook {
     @Volatile private var lastOverlaySyncTime = 0L
 
     private val FRAMES_RE = Regex("""totalFrames\s*=\s*(\d+)""")
-    private val TIMELINE_FRAMES_RE = Regex("""totalTimelineFrames\s*=\s*(\d+)""")
 
     private fun resolveMiStatusBarTypeface(bold: Boolean): Typeface? {
         if (!miTfChecked) {
@@ -1452,17 +1451,16 @@ object StatusBarFpsHook {
     }
 
     /**
-     * Read all per-mode / per-layer frame counters from a single timestats dump.
+     * Read all per-layer totalFrames content counters from a single timestats dump.
      *
-     * Each counter gets a stable key: mode blocks are keyed by their
-     * displayRefreshRate (e.g. "mode_120"), per-layer totalFrames by an ordinal
-     * ("layer_0"), the leading global totalFrames as "global". Keys are stable
-     * across polls while the mode set is unchanged, so the caller can compute
-     * per-counter deltas and pick the one that advanced the most — the actively
-     * rendering mode, regardless of which rate that is on this device.
+     * Each counter gets a flat ordinal key (c0, c1, …) in dump order. The first
+     * totalFrames line is the global total; the rest are per-layer counters.
+     * totalTimelineFrames (vsync-tick counters in the mode blocks) are
+     * deliberately excluded — they count vsyncs, not content frames, and would
+     * inflate the readout to the panel's vsync rate instead of the content rate.
      *
-     * totalTimelineFrames / totalFrames are 32-bit counters on current hardware
-     * (values well above 65536 observed), so no u16 wrap correction is needed.
+     * totalFrames values are 32-bit counters on current hardware (values well
+     * above 65536 observed), so no u16 wrap correction is needed.
      */
     private fun readBlockValues(): List<Pair<String, Long>>? {
         return try {
@@ -1470,28 +1468,14 @@ object StatusBarFpsHook {
             val reader = proc.inputStream.bufferedReader()
             var line: String?
             val counters = mutableListOf<Pair<String, Long>>()
-            var pendingRefreshRate: String? = null
-            var layerOrdinal = 0
+            var ordinal = 0
             while (true) {
                 line = reader.readLine() ?: break
-                when {
-                    line.startsWith("displayRefreshRate") -> {
-                        pendingRefreshRate = line.substringAfter('=', "").substringBefore(' ').trim()
-                    }
-                    TIMELINE_FRAMES_RE.containsMatchIn(line) -> {
-                        val c = TIMELINE_FRAMES_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                        if (c > 0L) {
-                            val key = pendingRefreshRate?.let { "mode_$it" } ?: "layer_l$layerOrdinal"
-                            counters.add(key to c)
-                        }
-                    }
-                    FRAMES_RE.containsMatchIn(line) -> {
-                        val c = FRAMES_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                        if (c > 0L) {
-                            val key = if (pendingRefreshRate == null) "global" else "layer_$layerOrdinal"
-                            if (pendingRefreshRate != null) layerOrdinal++
-                            counters.add(key to c)
-                        }
+                if (FRAMES_RE.containsMatchIn(line)) {
+                    val c = FRAMES_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                    if (c > 0L) {
+                        counters.add("c$ordinal" to c)
+                        ordinal++
                     }
                 }
             }
