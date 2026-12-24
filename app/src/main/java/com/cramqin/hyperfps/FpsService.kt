@@ -1197,7 +1197,7 @@ class FpsService : Service() {
                     val blockCounters = mutableListOf<Pair<String, Long>>()
                     var ordinal = 0
                     for (line in dumpLines) {
-                        FRAMES_RE.containsMatchIn(line) && run {
+                        if (FRAMES_RE.containsMatchIn(line)) {
                             val c = FRAMES_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
                             if (c > 0L) {
                                 blockCounters.add("c$ordinal" to c)
